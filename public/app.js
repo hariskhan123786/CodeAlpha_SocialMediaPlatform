@@ -136,22 +136,32 @@ function renderAuth(mode = 'login') {
     </section>
     <section class="auth-panel">
       <div class="auth-card">
-        <h2>${mode === 'login' ? 'Welcome back' : 'Join the circle'}</h2>
-        <p class="sub">${mode === 'login' ? 'Login to see what your circle is sharing today.' : 'Create your free account in under a minute. No spam, just your people.'}</p>
-        <div class="tabs">
+        <h2>${mode === 'login' ? 'Welcome back' : mode === 'register' ? 'Join the circle' : mode === 'forgot' ? 'Forgot password' : 'Set a new password'}</h2>
+        <p class="sub">${mode === 'login' ? 'Login to see what your circle is sharing today.' : mode === 'register' ? 'Create your free account in under a minute. No spam, just your people.' : mode === 'forgot' ? 'Enter your account email and we will send you a secure reset link.' : 'Choose a new password for your CIRCLE account.'}</p>
+        ${(mode==='login'||mode==='register') ? `<div class="tabs">
           <button class="${mode==='login'?'on':''}" onclick="renderAuth('login')">Login</button>
           <button class="${mode==='register'?'on':''}" onclick="renderAuth('register')">Create account</button>
-        </div>
+        </div>` : ''}
         <div class="form-err" id="auth-err"></div>
         <form id="auth-form">
           ${mode === 'register' ? `
           <div class="field"><label>Full name</label><input id="f-name" placeholder="e.g. Haris Khan" required></div>
           <div class="field"><label>Username</label><input id="f-username" placeholder="e.g. haris" required></div>
-          <div class="field"><label>Email</label><input id="f-email" type="email" placeholder="you@example.com" required></div>` : `
-          <div class="field"><label>Email or username</label><input id="f-id" placeholder="you@example.com" required></div>`}
+          <div class="field"><label>Email</label><input id="f-email" type="email" placeholder="you@example.com" required></div>
+          <div class="field"><label>Password</label><input id="f-pass" type="password" placeholder="Your password" required></div>`
+          : mode === 'forgot' ? `
+          <div class="field"><label>Email</label><input id="f-email" type="email" placeholder="you@example.com" required></div>`
+          : mode === 'reset' ? `
+          <div class="field"><label>New password</label><input id="f-pass" type="password" placeholder="At least 6 characters" required></div>
+          <div class="field"><label>Confirm new password</label><input id="f-pass2" type="password" placeholder="Repeat your new password" required></div>`
+          : `
+          <div class="field"><label>Email or username</label><input id="f-id" placeholder="you@example.com" required></div>
           <div class="field"><label>Password</label><input id="f-pass" type="password" placeholder="Your password" required></div>
-          <button class="btn btn-primary" type="submit" id="auth-btn">${mode === 'login' ? 'Login to CIRCLE' : 'Create my account'}</button>
+          <p style="text-align:right;margin:-6px 0 14px"><a href="#" onclick="event.preventDefault();renderAuth('forgot')" style="color:var(--accent,#E4572E);font-weight:600;font-size:14px">Forgot password?</a></p>`}
+          <button class="btn btn-primary" type="submit" id="auth-btn">${mode === 'login' ? 'Login to CIRCLE' : mode === 'register' ? 'Create my account' : mode === 'forgot' ? 'Send reset link' : 'Reset password'}</button>
+          ${(mode==='forgot'||mode==='reset') ? `<p style="text-align:center;margin-top:16px"><a href="#" onclick="event.preventDefault();renderAuth('login')" style="color:var(--accent,#E4572E);font-weight:600;font-size:14px">Back to login</a></p>` : ''}
         </form>
+        <div class="form-err" id="auth-ok" style="background:#E6F7EE;color:#166534;border-color:#A7E8C3"></div>
         <p class="auth-foot">CIRCLE — Social Media Platform<br>Developed by <b>Haris Khan</b> · CodeAlpha Full Stack Internship</p>
       </div>
     </section>
@@ -161,6 +171,20 @@ function renderAuth(mode = 'login') {
     const err = $('#auth-err'); err.style.display = 'none';
     const btn = $('#auth-btn'); btn.textContent = 'Please wait…'; btn.disabled = true;
     try {
+      if (mode === 'forgot') {
+        const data = await api('/api/auth/forgot-password', { method: 'POST', body: { email: $('#f-email').value } });
+        const ok = $('#auth-ok'); ok.textContent = data.message + (data.emailConfigured ? '' : ' Note: email delivery is not configured yet, so please contact the admin if the email does not arrive.');
+        ok.style.display = 'block'; btn.textContent = 'Send reset link'; btn.disabled = false;
+        return;
+      }
+      if (mode === 'reset') {
+        if ($('#f-pass').value !== $('#f-pass2').value) throw new Error('Passwords do not match');
+        const token = new URLSearchParams(location.search).get('reset') || '';
+        const data = await api('/api/auth/reset-password', { method: 'POST', body: { token, newPassword: $('#f-pass').value } });
+        history.replaceState({}, '', location.pathname);
+        toast(data.message); renderAuth('login');
+        return;
+      }
       let data;
       if (mode === 'register') {
         data = await api('/api/auth/register', { method: 'POST', body: {
@@ -176,7 +200,7 @@ function renderAuth(mode = 'login') {
       renderApp();
     } catch (ex) {
       err.textContent = ex.message; err.style.display = 'block';
-      btn.textContent = mode === 'login' ? 'Login to CIRCLE' : 'Create my account'; btn.disabled = false;
+      btn.textContent = mode === 'login' ? 'Login to CIRCLE' : mode === 'register' ? 'Create my account' : mode === 'forgot' ? 'Send reset link' : 'Reset password'; btn.disabled = false;
     }
   });
 }
@@ -895,6 +919,7 @@ async function sendMessage(e, userId) {
 }
 /* ---------------- BOOT ---------------- */
 (async function boot() {
+  if (new URLSearchParams(location.search).get('reset')) { renderAuth('reset'); return; }
   if (state.token) {
     try {
       const { user } = await api('/api/me');

@@ -106,11 +106,11 @@ function seed() {
     {id:'m_2',fromId:'u_haris',toId:'u_ayesha',text:'Thank you, Ayesha! Stories and reels are in now too.',read:true,createdAt:hoursAgo(1.2)},
     {id:'m_3',fromId:'u_ali',toId:'u_haris',text:'Tested the post photo upload — it works smoothly.',read:false,createdAt:hoursAgo(0.6)}
   ];
-  return { users, posts, comments, likes, follows, stories, notifications, bookmarks: [], messages, calls: [] };
+  return { users, posts, comments, likes, follows, stories, notifications, bookmarks: [], messages, calls: [], passwordResets: [] };
 }
 
 // ---------------- data layer (Postgres via DATABASE_URL, else JSON) ----------------
-const COLLECTIONS = ['users', 'posts', 'comments', 'likes', 'follows', 'stories', 'notifications', 'bookmarks', 'messages', 'calls'];
+const COLLECTIONS = ['users', 'posts', 'comments', 'likes', 'follows', 'stories', 'notifications', 'bookmarks', 'messages', 'calls', 'passwordResets'];
 let db = null;
 let pool = null;
 let dbMode = 'json';
@@ -202,6 +202,7 @@ async function persist() {
 const ready = initDb().then(async () => {
   if (!Array.isArray(db.messages)) db.messages = [];
   if (!Array.isArray(db.calls)) db.calls = [];
+  if (!Array.isArray(db.passwordResets)) db.passwordResets = [];
   for (const u of db.users) ensureSettings(u);
   for (const st of db.stories) { if (!Array.isArray(st.views)) st.views = []; if (!Array.isArray(st.likes)) st.likes = []; }
   const adm = db.users.find(u => u.email && u.email.toLowerCase() === 'hariskhangamer4@gmail.com');
@@ -390,7 +391,62 @@ app.post('/api/auth/login', wrap(async (req, res) => {
   res.json({ token: signToken(user), user: publicUser(user, user) });
 }));
 
+// ---------------- forgot / reset password ----------------
+// Secure token flow backed by the Supabase Postgres database (social_passwordResets).
+// Email delivery uses Resend when RESEND_API_KEY + EMAIL_FROM are configured.
+const resetAttempts = new Map();
+function hashResetToken(token) { return crypto.createHash('sha256').update(String(token)).digest('hex'); }
+async function sendResetEmail(to, resetUrl) {
+  const key = process.env.RESEND_API_KEY, from = process.env.EMAIL_FROM;
+  if (!key || !from) return false;
+  const r = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from, to: [to], subject: 'Reset your CIRCLE password',
+      html: `<p>We received a request to reset your CIRCLE password.</p><p><a href="${resetUrl}">Reset your password</a></p><p>This link expires in 30 minutes. If you did not request this, ignore this email.</p>` })
+  });
+  if (!r.ok) throw new Error('Email delivery failed');
+  return true;
+}
+app.post('/api/auth/forgot-password', wrap(async (req, res) => {
+  const email = String((req.body || {}).email || '').trim().toLowerCase();
+  if (!/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
+  const ip = req.ip || 'unknown';
+  const recent = (resetAttempts.get(ip) || []).filter(t => Date.now() - t < 3600e3);
+  if (recent.length >= 5) return res.status(429).json({ error: 'Too many reset requests. Please try again later.' });
+  recent.push(Date.now()); resetAttempts.set(ip, recent);
+  const user = db.users.find(u => u.email.toLowerCase() === email);
+  const generic = { ok: true, message: 'If an account exists for that email, a password reset link has been sent.' };
+  if (!user) return res.json(generic);
+  const token = crypto.randomBytes(32).toString('base64url');
+  db.passwordResets = db.passwordResets.filter(r => r.userId !== user.id);
+  db.passwordResets.push({ id: uid('pr'), userId: user.id, tokenHash: hashResetToken(token), expiresAt: new Date(Date.now() + 30 * 60e3).toISOString(), createdAt: now() });
+  await persist();
+  const base = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+  const resetUrl = `${base}/?reset=${token}`;
+  let emailed = false;
+  try { emailed = await sendResetEmail(user.email, resetUrl); } catch (e) { console.error('Reset email failed:', e.message); }
+  const out = { ...generic, emailConfigured: !!(process.env.RESEND_API_KEY && process.env.EMAIL_FROM), emailed };
+  if (!IS_VERCEL) out.devResetUrl = resetUrl; // local testing only, never in production
+  res.json(out);
+}));
+app.post('/api/auth/reset-password', wrap(async (req, res) => {
+  const { token, newPassword } = req.body || {};
+  if (!token) return res.status(400).json({ error: 'Reset link is missing or invalid' });
+  if (String(newPassword || '').length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  const hash = hashResetToken(token);
+  const rec = db.passwordResets.find(r => r.tokenHash === hash);
+  if (!rec || new Date(rec.expiresAt).getTime() < Date.now()) return res.status(400).json({ error: 'This reset link is invalid or has expired. Please request a new one.' });
+  const user = db.users.find(u => u.id === rec.userId);
+  if (!user) return res.status(400).json({ error: 'This reset link is invalid or has expired. Please request a new one.' });
+  user.password = hashPassword(String(newPassword));
+  db.passwordResets = db.passwordResets.filter(r => r.userId !== user.id);
+  await persist();
+  res.json({ ok: true, message: 'Your password has been reset. Please log in with your new password.' });
+}));
+
 app.get('/api/me', auth, (req, res) => res.json({ user: publicUser(req.user, req.user) }));
+
 
 app.put('/api/me', auth, wrap(async (req, res) => {
   const { name, bio, location, website, avatarColor, avatarUrl, coverUrl } = req.body || {};
@@ -972,7 +1028,7 @@ app.delete('/api/admin/users/:id', auth, adminOnly, wrap(async (req, res) => {
 }));
 
 app.get('/api/health', (req, res) => res.json({
-  ok: true, app: 'CIRCLE', version: '5.0.0', dbMode, permanent: dbMode === 'postgres', features: ['carousel','drafts','scheduling','story-filters','story-stickers','gallery-reels','voice-messages','video-calls','hashtags','highlights'],
+  ok: true, app: 'CIRCLE', version: '5.0.0', dbMode, permanent: dbMode === 'postgres', features: ['forgot-password','password-reset','carousel','drafts','scheduling','story-filters','story-stickers','gallery-reels','voice-messages','video-calls','hashtags','highlights'],
   users: db ? db.users.length : 0, posts: db ? db.posts.length : 0,
   comments: db ? db.comments.length : 0, messages: db && db.messages ? db.messages.length : 0, reels: db ? db.posts.filter(p=>p.type==='reel').length : 0
 }));
