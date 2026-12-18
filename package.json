@@ -2,7 +2,8 @@
   "author": "Haris Khan",
   "dependencies": {
     "express": "^4.19.2",
-    "pg": "^8.13.1"
+    "pg": "^8.13.1",
+    "web-push": "^3.6.7"
   },
   "description": "CIRCLE \u2014 Social Media Platform by Haris Khan (CodeAlpha Full Stack Task 2)",
   "keywords": [
@@ -16,9 +17,10 @@
   "name": "circle-social-media-platform",
   "scripts": {
     "dev": "node --watch server.js",
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test tests/circle.test.js"
   },
-  "version": "4.0.0",
+  "version": "6.0.0",
   "engines": {
     "node": ">=18"
   }

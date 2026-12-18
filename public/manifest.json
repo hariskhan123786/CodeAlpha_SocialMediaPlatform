@@ -1,1 +1,46 @@
-{"name":"CIRCLE — Your people, your circle","short_name":"CIRCLE","start_url":"/","display":"standalone","background_color":"#0B0F14","theme_color":"#0B0F14","icons":[{"src":"/logo.svg","sizes":"any","type":"image/svg+xml","purpose":"any"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"}]}
+{
+  "name": "CIRCLE \u2014 Your people, your circle",
+  "short_name": "CIRCLE",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0F14",
+  "theme_color": "#0B0F14",
+  "icons": [
+    {
+      "src": "/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
+  "description": "CIRCLE \u2014 social media platform by Haris Khan. Posts, stories, reels, messages and group chats.",
+  "scope": "/",
+  "shortcuts": [
+    {
+      "name": "Create post",
+      "url": "/",
+      "icons": [
+        {
+          "src": "/icon-512.png",
+          "sizes": "512x512"
+        }
+      ]
+    },
+    {
+      "name": "Messages",
+      "url": "/",
+      "icons": [
+        {
+          "src": "/icon-512.png",
+          "sizes": "512x512"
+        }
+      ]
+    }
+  ]
+}

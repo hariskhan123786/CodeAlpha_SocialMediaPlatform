@@ -119,3 +119,89 @@ Developed by **Haris Khan** · GitHub: [@hariskhan123786](https://github.com/har
 - Live video calls (WebRTC, incoming call accept/decline, polling signaling)
 - Hashtag pages (#tag tap) + trending
 - Profile highlights with editable gallery covers
+
+## CIRCLE v6 — reliability, privacy & moderation update
+
+### Architecture changes (the big ones)
+- **Row-level persistence.** The old data layer rewrote the *entire* database
+  (DELETE + re-INSERT of every table) on each like/comment. v6 diffs the
+  in-memory state against the last loaded snapshot and writes **only changed
+  rows** (upserts + deletes of removed ids) inside one transaction.
+- **Optimistic concurrency.** A `version` counter in `social_meta` is locked
+  per write. If another serverless instance wrote first, the writer reloads
+  the remote state and re-applies only its own row-level changes on top, so
+  concurrent activity can no longer overwrite other users' data. Instances
+  also refresh when they detect a newer version.
+- **Additive, idempotent migrations only** — new `social_*` tables
+  (followRequests, reports, commentLikes, groups, pushSubscriptions,
+  auditLog, emailChanges) and JSONB expression indexes are created with
+  `IF NOT EXISTS`; existing live data is never wiped or reshaped.
+- **Lazy media.** Uploaded photos/videos/voice notes are no longer inlined as
+  base64 in feed/profile JSON. Serializers return signed `/api/media/...`
+  URLs; the endpoint checks the signature or the viewer's permission
+  (private posts, close-friends stories and DM media stay private), serves
+  the bytes with ETag + private caching. Feed JSON shrinks from megabytes to
+  kilobytes. (Object storage such as Supabase Storage is still the long-term
+  home for media bytes; the URL-based API is already compatible with it.)
+- **Pagination everywhere** — feed, reels, profile posts, comments,
+  notifications, bookmarks, hashtags and admin posts accept
+  `?limit=&cursor=` (or `offset`) and return `nextCursor`/`hasMore`.
+  The feed infinite-scrolls, reels snap full-screen with muted autoplay and
+  pause-offscreen, and pull-to-refresh works on the feed.
+- **Cheaper real-time.** `/api/live` polling now sends an ETag (unchanged
+  polls are 304s) and presence heartbeats are persisted (throttled) so
+  "Active now" works across instances. Supabase Realtime remains a future
+  upgrade; polling is the serverless-friendly transport today.
+
+### Privacy & moderation
+- **Private accounts are really private**: following one sends a follow
+  request (approve/reject in Notifications); posts, stories, reels, follower
+  lists and comments stay hidden until approved. Going public auto-approves
+  pending requests.
+- **Close Friends**: pick a list in Settings; stories can be shared with
+  "Close friends only".
+- **Report & moderation**: report any post/comment/user with a reason; the
+  admin gets a reports queue (delete content / suspend user / dismiss),
+  suspend/unsuspend any user (suspended accounts cannot log in or post and
+  their sessions are revoked), and every moderation action lands in an
+  audit log.
+- **Email safety**: changing email requires the current password plus a
+  verification link sent to the *new* address; new accounts get an email
+  verification link (Resend). Admin identity comes from `ADMIN_EMAIL` env,
+  never from hardcoded code. "Sign out all other devices" revokes sessions.
+
+### Social features
+- **Onboarding** for new users: pick interests, follow suggested people.
+  Suggestions are ranked by mutuals, shared interests and followers, with a
+  human reason ("Followed by 3 people you follow").
+- **Comments**: one-level reply threading, comment likes, @mention
+  notifications (mentions also work in post captions).
+- **DM upgrades**: photo messages, emoji reactions, and **group chats**
+  (create group, group thread with sender names, unread counts).
+- **Push notifications (Web Push)**: service worker (`/sw.js`) + subscribe
+  flow in Settings. Disabled gracefully until `VAPID_PUBLIC_KEY`,
+  `VAPID_PRIVATE_KEY` (and optional `VAPID_SUBJECT`) env vars are set —
+  generate a pair with `npx web-push generate-vapid-keys`. No keys in code.
+- Loading skeletons, better empty states, OG/Twitter share tags, PWA
+  manifest shortcuts, mobile access to Saved/Alerts/Settings.
+
+### Tests
+```bash
+npm test   # node:test — boots the real server on a throwaway database
+```
+12 integration tests cover auth, the private follow-request flow, pagination,
+the media endpoint (incl. unsigned private media blocked), comment threading/
+likes/mentions, report → suspend → login blocked, draft IDOR, XSS handling,
+email-change password gate, push-disabled behaviour, DM photo/reactions/
+groups, onboarding/close-friends stories, and live-polling ETags.
+
+### Environment variables
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | Supabase/Postgres connection (permanent data) |
+| `JWT_SECRET` | Session token signing (required in production) |
+| `ADMIN_EMAIL` | Account promoted to admin on boot |
+| `ADMIN_PASSWORD` / `DEMO_PASSWORD` | Seeded account passwords (first seed only) |
+| `RESEND_API_KEY` + `EMAIL_FROM` | Transactional email (reset/verify); needs a verified Resend domain for real recipients |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Web Push notifications |
+| `APP_URL` | Canonical base URL for email links |
