@@ -508,7 +508,7 @@ async function renderSettings(){
   <div class="settings-card"><h3>Password</h3><p class="sub2">Change your account password.</p>
    <form id="password-form">
     <div class="field"><label>Current password</label><input id="p-current" type="password" required></div>
-    <div class="field"><label>New password</label><input id="p-new" type="password" required minlength="6"></div>
+    <div class="field"><label>New password</label><input id="p-new" type="password" required minlength="8"></div>
     <button class="btn btn-accent btn-sm" type="submit">Change password</button>
    </form></div>
   <div class="settings-card"><h3>Session</h3><p class="sub2">Signed in as @${esc(user.username)}.</p>
@@ -522,7 +522,7 @@ async function renderSettings(){
     state.me=d.user; toast('Account saved.'); renderSettings();
    }catch(ex){toast(ex.message);} });
   $('#password-form').addEventListener('submit',async e=>{e.preventDefault();
-   try{ await api('/api/me/password',{method:'POST',body:{currentPassword:$('#p-current').value,newPassword:$('#p-new').value}});
+   try{ const _pd=await api('/api/me/password',{method:'POST',body:{currentPassword:$('#p-current').value,newPassword:$('#p-new').value}}); if(_pd.token){state.token=_pd.token;localStorage.setItem('circle_token',_pd.token);}
     toast('Password changed.'); e.target.reset();
    }catch(ex){toast(ex.message);} });
   const df=$('#delete-form');

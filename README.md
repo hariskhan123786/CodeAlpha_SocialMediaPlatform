@@ -51,10 +51,18 @@ seeds demo data automatically on first run. Without it, a local JSON database
 
 ## Demo Accounts
 
-| Role | Email | Password |
-|---|---|---|
+Demo users, posts, stories, comments, likes and follows are seeded automatically
+on first run. Seeded passwords are taken from the `ADMIN_PASSWORD` /
+`DEMO_PASSWORD` environment variables; if unset they are random, so set them
+before first seed if you need those logins. Never commit real passwords.
 
-Demo users, posts, stories, comments, likes and follows are seeded automatically.
+## Security notes
+
+- Set a strong `JWT_SECRET` in production (without it, an ephemeral secret is
+  used and sessions reset on restart).
+- Passwords are hashed with scrypt; session tokens are HMAC-signed and revoked
+  on password change/reset. Auth and content endpoints are rate-limited and
+  security headers (CSP, frame denial, nosniff, HSTS on Vercel) are set.
 
 ## API
 

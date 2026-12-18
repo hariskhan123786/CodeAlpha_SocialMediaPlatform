@@ -70,7 +70,9 @@ function timeAgo(iso) {
 }
 function avatar(u, size = 46) {
   if (!u) return `<div class="av-fallback" style="width:${size}px;height:${size}px;background:#999;font-size:${size*0.38}px">?</div>`;
-  if (u.avatarUrl) return `<img class="av" src="${esc(u.avatarUrl)}" alt="${esc(u.name)}" style="width:${size}px;height:${size}px" loading="lazy" onerror="this.outerHTML=avatarFallback('${esc(u.name)}','${esc(u.avatarColor||'#E4572E')}',${size})">`;
+  // Never interpolate user data into an inline event handler (entity decoding
+  // would re-enable quote breakout / stored XSS). Fallback uses a data attr.
+  if (u.avatarUrl) return `<img class="av" src="${esc(u.avatarUrl)}" alt="${esc(u.name)}" data-fb-name="${esc(u.name)}" data-fb-color="${esc(u.avatarColor||'#E4572E')}" data-fb-size="${size}" style="width:${size}px;height:${size}px" loading="lazy" onerror="this.outerHTML=avatarFallback(this.dataset.fbName,this.dataset.fbColor,Number(this.dataset.fbSize))">`;
   return avatarFallback(u.name, u.avatarColor, size);
 }
 function avatarFallback(name, color, size) {

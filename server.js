@@ -10,12 +10,47 @@ const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
-const SECRET = process.env.JWT_SECRET || 'circle-social-dev-secret-change-in-production';
+// Never fall back to a known secret: if JWT_SECRET is unset, use an ephemeral
+// random one (sessions reset on restart) so tokens cannot be forged from source.
+const SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
+if (!process.env.JWT_SECRET) console.warn('CIRCLE: JWT_SECRET not set — using ephemeral secret; set JWT_SECRET in production env.');
 const IS_VERCEL = !!process.env.VERCEL;
 const DB_FILE = IS_VERCEL
   ? path.join('/tmp', 'circle-db.json')
   : path.join(__dirname, 'data', 'db.json');
 
+app.disable('x-powered-by');
+if (IS_VERCEL) app.set('trust proxy', 1); // real client IP for rate limiting behind Vercel
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  if (IS_VERCEL) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  // Inline handlers are used by the SPA, so script-src needs 'unsafe-inline';
+  // frame/object/base restrictions still block clickjacking + injection sinks.
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; media-src 'self' data: https: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'");
+  next();
+});
+// Simple in-memory rate limiter (per instance; blunts brute-force/spam bursts).
+const rateBuckets = new Map();
+function rateLimit({ windowMs, max, key }) {
+  return (req, res, next) => {
+    const k = key(req); const nowMs = Date.now();
+    let hits = (rateBuckets.get(k) || []).filter(t => nowMs - t < windowMs);
+    if (hits.length >= max) {
+      res.setHeader('Retry-After', String(Math.ceil(windowMs / 1000)));
+      return res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+    }
+    hits.push(nowMs); rateBuckets.set(k, hits);
+    if (rateBuckets.size > 5000) for (const [kk, vv] of rateBuckets) if (!vv.length || nowMs - vv[vv.length-1] > windowMs) rateBuckets.delete(kk);
+    next();
+  };
+}
+const ipKey = (prefix) => (req) => prefix + ':' + (req.ip || 'unknown');
+const userKey = (prefix) => (req) => prefix + ':' + (req.user ? req.user.id : (req.ip || 'unknown'));
+app.use('/api', rateLimit({ windowMs: 10*60e3, max: 2000, key: ipKey('api') }));
 app.use(express.json({ limit: '14mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -29,8 +64,10 @@ function verifyPassword(password, stored) {
   const [salt, hash] = String(stored || '').split(':');
   if (!salt || !hash) return false;
   const candidate = crypto.scryptSync(password, salt, 64);
-  return crypto.timingSafeEqual(candidate, Buffer.from(hash, 'hex'));
+  const storedBuf = Buffer.from(hash, 'hex');
+  return storedBuf.length === candidate.length && crypto.timingSafeEqual(candidate, storedBuf);
 }
+const DUMMY_HASH = hashPassword(crypto.randomBytes(16).toString('hex'));
 const uid = (p) => p + '_' + crypto.randomBytes(6).toString('hex');
 const now = () => new Date().toISOString();
 const hoursAgo = (h) => new Date(Date.now() - h * 3600e3).toISOString();
@@ -38,8 +75,10 @@ const img = (id, w = 1200) => `https://images.unsplash.com/${id}?q=80&w=${w}&aut
 
 // ---------------- seed data ----------------
 function seed() {
-  const demoPw = hashPassword('demo1234');
-  const adminPw = hashPassword('velora123');
+  // Seeded passwords come from env; otherwise random (unknown) so a fresh
+  // install never ships with credentials readable in the public source.
+  const demoPw = hashPassword(process.env.DEMO_PASSWORD || crypto.randomBytes(18).toString('base64url'));
+  const adminPw = hashPassword(process.env.ADMIN_PASSWORD || crypto.randomBytes(18).toString('base64url'));
   const users = [
     { id: 'u_admin', name: 'Haris Khan', username: 'hariskhan', email: 'hariskhangamer4@gmail.com', password: adminPw, role: 'admin', bio: 'Founder of CIRCLE. Full Stack Developer building web apps, AI products and CodeWithHaris.', location: 'Quetta, Pakistan', website: 'https://github.com/hariskhan123786', avatarColor: '#e4572e', avatarUrl: img('photo-1507003211169-0a1dd7228f2d', 400), coverUrl: img('photo-1497366216548-37526070297c', 1600), verified: true, createdAt: hoursAgo(720) },
     { id: 'u_haris', name: 'Haris Khan', username: 'haris', email: 'haris@demo.com', password: demoPw, role: 'user', bio: 'Full Stack Developer | Building web apps, AI products and CodeWithHaris. Learn coding for one minute a day.', location: 'Quetta, Pakistan', website: 'https://github.com/hariskhan123786', avatarColor: '#e4572e', avatarUrl: img('photo-1506794778202-cad84cf45f1d', 400), coverUrl: img('photo-1498050108023-c5249f4df085', 1600), verified: true, createdAt: hoursAgo(240) },
@@ -164,7 +203,9 @@ async function initDb() {
   }
 }
 
-async function persist() {
+let persistQueue = Promise.resolve();
+function persist() { const run = persistQueue.then(() => persistNow(), () => persistNow()); persistQueue = run.catch(() => {}); return run; }
+async function persistNow() {
   if (pool) {
     const client = await pool.connect();
     try {
@@ -210,12 +251,12 @@ const ready = initDb().then(async () => {
 });
 app.use('/api', async (req, res, next) => {
   try { await ready; next(); }
-  catch (err) { res.status(500).json({ error: 'Database error: ' + err.message }); }
+  catch (err) { console.error(err); res.status(500).json({ error: 'Server error. Please try again.' }); }
 });
 
 // ---------------- auth ----------------
 function signToken(user) {
-  const payload = Buffer.from(JSON.stringify({ sub: user.id, username: user.username, exp: Date.now() + 7 * 24 * 3600e3 })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ sub: user.id, username: user.username, tv: user.tokenVersion || 0, exp: Date.now() + 7 * 24 * 3600e3 })).toString('base64url');
   const sig = crypto.createHmac('sha256', SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
@@ -233,6 +274,7 @@ function auth(req, res, next) {
   if (data.exp < Date.now()) return res.status(401).json({ error: 'Token expired, login again' });
   req.user = db.users.find(u => u.id === data.sub);
   if (!req.user) return res.status(401).json({ error: 'User not found' });
+  if ((data.tv || 0) !== (req.user.tokenVersion || 0)) return res.status(401).json({ error: 'Session expired, login again' });
   next();
 }
 function optionalAuth(req, res, next) {
@@ -245,21 +287,33 @@ function adminOnly(req, res, next) {
 }
 const wrap = (fn) => async (req, res) => {
   try { await fn(req, res); }
-  catch (err) { console.error(err); if (!res.headersSent) res.status(500).json({ error: err.message }); }
+  catch (err) { console.error(err); if (!res.headersSent) res.status(500).json({ error: 'Server error. Please try again.' }); }
 };
 
+function dataUriMagicOk(x, kind) {
+  const b64 = x.slice(x.indexOf(',') + 1, x.indexOf(',') + 25);
+  let b; try { b = Buffer.from(b64, 'base64'); } catch { return false; }
+  if (kind === 'jpeg') return b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+  if (kind === 'png') return b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+  if (kind === 'webp') return b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP';
+  if (kind === 'mp4') return b.toString('ascii', 4, 8) === 'ftyp';
+  if (kind === 'webm') return b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3;
+  return true;
+}
 function cleanImage(v) {
   const x = String(v || '').trim();
   if (!x) return '';
   if (/^https?:\/\//i.test(x) && x.length <= 1000) return x;
-  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(x) && x.length <= 2200000) return x;
+  const im = x.match(/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/);
+  if (im && x.length <= 2200000 && dataUriMagicOk(x, im[1] === 'jpg' ? 'jpeg' : im[1])) return x;
   return null;
 }
 function cleanVideo(v) {
   const x = String(v || '').trim();
   if (!x) return '';
   if (/^https?:\/\/.+\.(mp4|webm|mov)(\?.*)?$/i.test(x) && x.length <= 1000) return x;
-  if (/^data:video\/(mp4|webm|quicktime);base64,[A-Za-z0-9+/=]+$/.test(x) && x.length <= 5600000) return x;
+  const vm = x.match(/^data:video\/(mp4|webm|quicktime);base64,[A-Za-z0-9+/=]+$/);
+  if (vm && x.length <= 5600000 && dataUriMagicOk(x, vm[1] === 'webm' ? 'webm' : 'mp4')) return x;
   return null;
 }
 function cleanAudio(v) {
@@ -267,6 +321,13 @@ function cleanAudio(v) {
   if (!x) return '';
   if (/^data:audio\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(x) && x.length <= 2800000) return x;
   return null;
+}
+function cleanWebsite(v) {
+  const x = String(v || '').trim().slice(0, 200);
+  if (!x) return '';
+  const withScheme = /^https?:\/\//i.test(x) ? x : 'https://' + x;
+  try { const u = new URL(withScheme); if (!['http:', 'https:'].includes(u.protocol) || !u.hostname.includes('.')) return null; return u.href.slice(0, 200); }
+  catch { return null; }
 }
 const STORY_FILTERS = ['none','vivid','warm','cool','mono','fade','sunset','noir'];
 const STORY_STICKERS = ['','love','fire','wow','lol','star','party','coffee','music','travel'];
@@ -359,20 +420,26 @@ function canViewContent(viewer, author) {
   return db.follows.some(f => f.followerId === viewer.id && f.followingId === author.id);
 }
 
+function canInteractWithPost(viewer, post) {
+  if (!post) return false;
+  if (viewer && (viewer.id === post.authorId || viewer.role === 'admin')) return true;
+  if (!isPublished(post)) return false;
+  return canViewContent(viewer, db.users.find(u => u.id === post.authorId));
+}
 // ---------------- auth routes ----------------
-app.post('/api/auth/register', wrap(async (req, res) => {
+app.post('/api/auth/register', rateLimit({ windowMs: 3600e3, max: 20, key: ipKey('register') }), wrap(async (req, res) => {
   const { name, username, email, password } = req.body || {};
   if (!name || !username || !email || !password) return res.status(400).json({ error: 'All fields are required' });
   const uname = String(username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
   if (uname.length < 3) return res.status(400).json({ error: 'Username must be at least 3 characters (letters, numbers, _)' });
   if (!/^\S+@\S+\.\S+$/.test(String(email))) return res.status(400).json({ error: 'Enter a valid email address' });
-  if (String(password).length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (String(password).length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
   if (db.users.some(u => u.username === uname)) return res.status(409).json({ error: 'Username already taken' });
   if (db.users.some(u => u.email.toLowerCase() === String(email).toLowerCase())) return res.status(409).json({ error: 'Email already registered' });
   const colors = ['#e4572e', '#0f766e', '#1d4ed8', '#9d174d', '#065f46', '#b45309'];
   const user = {
     id: uid('u'), name: String(name).trim().slice(0, 60), username: uname,
-    email: String(email).trim(), password: hashPassword(password), role: String(email).trim().toLowerCase() === 'hariskhangamer4@gmail.com' ? 'admin' : 'user',
+    email: String(email).trim(), password: hashPassword(password), role: 'user', // admin is never granted by self-registration
     bio: '', location: '', website: '', avatarColor: colors[db.users.length % colors.length],
     avatarUrl: '', coverUrl: img('photo-1497366216548-37526070297c', 1600), verified: false, settings: DEFAULT_SETTINGS(), createdAt: now()
   };
@@ -381,10 +448,11 @@ app.post('/api/auth/register', wrap(async (req, res) => {
   res.status(201).json({ token: signToken(user), user: publicUser(user, user) });
 }));
 
-app.post('/api/auth/login', wrap(async (req, res) => {
+app.post('/api/auth/login', rateLimit({ windowMs: 15*60e3, max: 15, key: (req) => 'login:' + (req.ip || '') + ':' + String((req.body||{}).identifier||'').toLowerCase().slice(0,80) }), wrap(async (req, res) => {
   const { identifier, password } = req.body || {};
   const id = String(identifier || '').trim().toLowerCase();
   const user = db.users.find(u => u.email.toLowerCase() === id || u.username === id);
+  if (!user) verifyPassword(String(password || ''), DUMMY_HASH); // equalise timing
   if (!user || !verifyPassword(String(password || ''), user.password)) {
     return res.status(401).json({ error: 'Invalid email/username or password' });
   }
@@ -422,7 +490,7 @@ app.post('/api/auth/forgot-password', wrap(async (req, res) => {
   db.passwordResets = db.passwordResets.filter(r => r.userId !== user.id);
   db.passwordResets.push({ id: uid('pr'), userId: user.id, tokenHash: hashResetToken(token), expiresAt: new Date(Date.now() + 30 * 60e3).toISOString(), createdAt: now() });
   await persist();
-  const base = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+  const base = (process.env.APP_URL || (IS_VERCEL ? 'https://circle-social-snowy.vercel.app' : `${req.protocol}://${req.get('host')}`)).replace(/\/$/, ''); // never trust Host header for reset links in production
   const resetUrl = `${base}/?reset=${token}`;
   let emailed = false;
   try { emailed = await sendResetEmail(user.email, resetUrl); } catch (e) { console.error('Reset email failed:', e.message); }
@@ -433,13 +501,14 @@ app.post('/api/auth/forgot-password', wrap(async (req, res) => {
 app.post('/api/auth/reset-password', wrap(async (req, res) => {
   const { token, newPassword } = req.body || {};
   if (!token) return res.status(400).json({ error: 'Reset link is missing or invalid' });
-  if (String(newPassword || '').length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (String(newPassword || '').length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
   const hash = hashResetToken(token);
   const rec = db.passwordResets.find(r => r.tokenHash === hash);
   if (!rec || new Date(rec.expiresAt).getTime() < Date.now()) return res.status(400).json({ error: 'This reset link is invalid or has expired. Please request a new one.' });
   const user = db.users.find(u => u.id === rec.userId);
   if (!user) return res.status(400).json({ error: 'This reset link is invalid or has expired. Please request a new one.' });
   user.password = hashPassword(String(newPassword));
+  user.tokenVersion = (user.tokenVersion || 0) + 1; // revoke existing sessions
   db.passwordResets = db.passwordResets.filter(r => r.userId !== user.id);
   await persist();
   res.json({ ok: true, message: 'Your password has been reset. Please log in with your new password.' });
@@ -453,7 +522,7 @@ app.put('/api/me', auth, wrap(async (req, res) => {
   if (name !== undefined) req.user.name = String(name).trim().slice(0, 60) || req.user.name;
   if (bio !== undefined) req.user.bio = String(bio).slice(0, 220);
   if (location !== undefined) req.user.location = String(location).slice(0, 80);
-  if (website !== undefined) req.user.website = String(website).slice(0, 200);
+  if (website !== undefined) { const w = cleanWebsite(website); if (w === null) return res.status(400).json({ error: 'Enter a valid website (https://…)' }); req.user.website = w; }
   if (avatarColor !== undefined && /^#[0-9a-fA-F]{6}$/.test(avatarColor)) req.user.avatarColor = avatarColor;
   if (avatarUrl !== undefined) { const v = cleanImage(avatarUrl); if (v === null) return res.status(400).json({ error: 'Invalid avatar photo' }); req.user.avatarUrl = v; }
   if (coverUrl !== undefined) { const v = cleanImage(coverUrl); if (v === null) return res.status(400).json({ error: 'Invalid cover photo' }); req.user.coverUrl = v; }
@@ -494,10 +563,11 @@ app.put('/api/me/settings', auth, wrap(async (req, res) => {
 app.post('/api/me/password', auth, wrap(async (req, res) => {
   const { currentPassword, newPassword } = req.body || {};
   if (!verifyPassword(String(currentPassword || ''), req.user.password)) return res.status(401).json({ error: 'Current password is wrong' });
-  if (String(newPassword || '').length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters' });
+  if (String(newPassword || '').length < 8) return res.status(400).json({ error: 'New password must be at least 8 characters' });
   req.user.password = hashPassword(String(newPassword));
+  req.user.tokenVersion = (req.user.tokenVersion || 0) + 1;
   await persist();
-  res.json({ ok: true });
+  res.json({ ok: true, token: signToken(req.user) });
 }));
 app.post('/api/users/:id/block', auth, wrap(async (req, res) => {
   const target = db.users.find(u => u.id === req.params.id);
@@ -612,6 +682,7 @@ app.post('/api/users/:id/follow', auth, wrap(async (req, res) => {
   const target = db.users.find(u => u.id === req.params.id);
   if (!target) return res.status(404).json({ error: 'User not found' });
   if (target.id === req.user.id) return res.status(400).json({ error: 'You cannot follow yourself' });
+  if (isBlockedBetween(req.user, target)) return res.status(403).json({ error: 'Unavailable with this user' });
   const idx = db.follows.findIndex(f => f.followerId === req.user.id && f.followingId === target.id);
   let following;
   if (idx >= 0) { db.follows.splice(idx, 1); following = false; }
@@ -635,7 +706,7 @@ app.get('/api/feed', optionalAuth, (req, res) => {
   res.json({ posts: sortedPosts(list).map(p => publicPost(p, req.user)) });
 });
 
-app.post('/api/posts', auth, wrap(async (req, res) => {
+app.post('/api/posts', auth, rateLimit({ windowMs: 10*60e3, max: 60, key: userKey('create') }), wrap(async (req, res) => {
   const content = String(req.body?.content || '').trim();
   const images = cleanImages(req.body?.images, req.body?.imageUrl);
   const type = req.body?.type === 'reel' ? 'reel' : 'post';
@@ -732,7 +803,7 @@ app.delete('/api/posts/:id', auth, wrap(async (req, res) => {
 
 app.post('/api/posts/:id/like', auth, wrap(async (req, res) => {
   const post = db.posts.find(p => p.id === req.params.id);
-  if (!post) return res.status(404).json({ error: 'Post not found' });
+  if (!post || !canInteractWithPost(req.user, post)) return res.status(404).json({ error: 'Post not found' });
   const idx = db.likes.findIndex(l => l.postId === post.id && l.userId === req.user.id);
   let liked;
   if (idx >= 0) { db.likes.splice(idx, 1); liked = false; }
@@ -747,7 +818,7 @@ app.post('/api/posts/:id/like', auth, wrap(async (req, res) => {
 
 app.post('/api/posts/:id/bookmark', auth, wrap(async (req, res) => {
   const post = db.posts.find(p => p.id === req.params.id);
-  if (!post) return res.status(404).json({ error: 'Post not found' });
+  if (!post || !canInteractWithPost(req.user, post)) return res.status(404).json({ error: 'Post not found' });
   const idx = db.bookmarks.findIndex(b => b.postId === post.id && b.userId === req.user.id);
   let bookmarked;
   if (idx >= 0) { db.bookmarks.splice(idx, 1); bookmarked = false; }
@@ -758,13 +829,13 @@ app.post('/api/posts/:id/bookmark', auth, wrap(async (req, res) => {
 
 app.get('/api/bookmarks', auth, (req, res) => {
   const ids = db.bookmarks.filter(b => b.userId === req.user.id).map(b => b.postId);
-  const posts = sortedPosts(db.posts.filter(p => ids.includes(p.id))).map(p => publicPost(p, req.user));
+  const posts = sortedPosts(db.posts.filter(p => ids.includes(p.id) && canInteractWithPost(req.user, p))).map(p => publicPost(p, req.user));
   res.json({ posts });
 });
 
 app.get('/api/posts/:id/comments', optionalAuth, (req, res) => {
   const post = db.posts.find(p => p.id === req.params.id);
-  if (!post) return res.status(404).json({ error: 'Post not found' });
+  if (!post || !canInteractWithPost(req.user, post)) return res.status(404).json({ error: 'Post not found' });
   const comments = db.comments.filter(c => c.postId === post.id)
     .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
     .map(c => ({
@@ -775,9 +846,9 @@ app.get('/api/posts/:id/comments', optionalAuth, (req, res) => {
   res.json({ comments });
 });
 
-app.post('/api/posts/:id/comments', auth, wrap(async (req, res) => {
+app.post('/api/posts/:id/comments', auth, rateLimit({ windowMs: 10*60e3, max: 120, key: userKey('comment') }), wrap(async (req, res) => {
   const post = db.posts.find(p => p.id === req.params.id);
-  if (!post) return res.status(404).json({ error: 'Post not found' });
+  if (!post || !canInteractWithPost(req.user, post)) return res.status(404).json({ error: 'Post not found' });
   const content = String(req.body?.content || '').trim();
   if (!content) return res.status(400).json({ error: 'Comment is required' });
   if (content.length > 500) return res.status(400).json({ error: 'Comment is too long (max 500 characters)' });
@@ -820,7 +891,7 @@ app.get('/api/stories', optionalAuth, (req, res) => {
   res.json({ stories });
 });
 
-app.post('/api/stories', auth, wrap(async (req, res) => {
+app.post('/api/stories', auth, rateLimit({ windowMs: 10*60e3, max: 60, key: userKey('create') }), wrap(async (req, res) => {
   const imageUrl = cleanImage(req.body?.imageUrl); if (imageUrl === null) return res.status(400).json({ error: 'Photo is invalid or too large. Try a smaller photo.' });
   const caption = String(req.body?.caption || '').trim().slice(0, 80);
   if (!imageUrl) return res.status(400).json({ error: 'Choose a photo for your story' });
@@ -835,14 +906,14 @@ app.post('/api/stories', auth, wrap(async (req, res) => {
 
 app.post('/api/stories/:id/view', auth, wrap(async (req, res) => {
   const story = db.stories.find(s => s.id === req.params.id);
-  if (!story) return res.status(404).json({ error: 'Story not found' });
+  if (!story || !canViewContent(req.user, db.users.find(u => u.id === story.authorId))) return res.status(404).json({ error: 'Story not found' });
   if (!Array.isArray(story.views)) story.views = [];
   if (story.authorId !== req.user.id && !story.views.includes(req.user.id)) { story.views.push(req.user.id); await persist(); }
   res.json({ viewsCount: story.views.length });
 }));
 app.post('/api/stories/:id/like', auth, wrap(async (req, res) => {
   const story = db.stories.find(s => s.id === req.params.id);
-  if (!story) return res.status(404).json({ error: 'Story not found' });
+  if (!story || !canViewContent(req.user, db.users.find(u => u.id === story.authorId))) return res.status(404).json({ error: 'Story not found' });
   if (!Array.isArray(story.likes)) story.likes = [];
   const idx = story.likes.indexOf(req.user.id);
   let liked;
@@ -885,7 +956,7 @@ app.get('/api/messages/:userId', auth, wrap(async (req, res) => {
     .sort((a,b) => new Date(a.createdAt) - new Date(b.createdAt));
   res.json({ user: publicUser(other, req.user), messages });
 }));
-app.post('/api/messages/:userId', auth, wrap(async (req, res) => {
+app.post('/api/messages/:userId', auth, rateLimit({ windowMs: 10*60e3, max: 200, key: userKey('dm') }), wrap(async (req, res) => {
   const other = db.users.find(u => u.id === req.params.userId);
   if (!other) return res.status(404).json({ error: 'User not found' });
   if (other.id === req.user.id) return res.status(400).json({ error: 'You cannot message yourself' });
@@ -914,12 +985,12 @@ function publicCall(c, viewer) {
     iceFrom: c.iceFrom || [], iceTo: c.iceTo || [], createdAt: c.createdAt,
     other: publicUser(db.users.find(u => u.id === otherId), viewer) };
 }
-app.post('/api/calls/:userId', auth, wrap(async (req, res) => {
+app.post('/api/calls/:userId', auth, rateLimit({ windowMs: 10*60e3, max: 30, key: userKey('call') }), wrap(async (req, res) => {
   const other = db.users.find(u => u.id === req.params.userId);
   if (!other) return res.status(404).json({ error: 'User not found' });
   if (other.id === req.user.id) return res.status(400).json({ error: 'You cannot call yourself' });
   if (isBlockedBetween(req.user, other)) return res.status(403).json({ error: 'Calling is unavailable with this user' });
-  if (!req.body?.offer || !req.body.offer.sdp) return res.status(400).json({ error: 'Call offer is missing' });
+  if (!req.body?.offer || !req.body.offer.sdp || String(req.body.offer.sdp).length > 60000) return res.status(400).json({ error: 'Call offer is missing or too large' });
   db.calls = (db.calls || []).filter(c => !(c.fromId === req.user.id && c.toId === other.id && c.status === 'ringing'));
   const call = { id: uid('call'), fromId: req.user.id, toId: other.id, status: 'ringing', offer: req.body.offer, answer: null, iceFrom: [], iceTo: [], createdAt: now() };
   db.calls.push(call);
@@ -939,7 +1010,7 @@ app.get('/api/calls/:id', auth, (req, res) => {
 app.post('/api/calls/:id/answer', auth, wrap(async (req, res) => {
   const call = (db.calls || []).find(c => c.id === req.params.id);
   if (!call || call.toId !== req.user.id) return res.status(404).json({ error: 'Call not found' });
-  if (!req.body?.answer || !req.body.answer.sdp) return res.status(400).json({ error: 'Call answer is missing' });
+  if (!req.body?.answer || !req.body.answer.sdp || String(req.body.answer.sdp).length > 60000) return res.status(400).json({ error: 'Call answer is missing or too large' });
   call.answer = req.body.answer; call.status = 'active';
   await persist();
   res.json({ call: publicCall(call, req.user) });
@@ -948,7 +1019,7 @@ app.post('/api/calls/:id/ice', auth, wrap(async (req, res) => {
   const call = (db.calls || []).find(c => c.id === req.params.id);
   if (!call || (call.fromId !== req.user.id && call.toId !== req.user.id)) return res.status(404).json({ error: 'Call not found' });
   const cand = req.body?.candidate;
-  if (cand && cand.candidate) {
+  if (cand && cand.candidate && String(cand.candidate).length <= 1000) {
     const list = call.fromId === req.user.id ? call.iceFrom : call.iceTo;
     if (list.length < 60) list.push(cand);
     await persist();
@@ -1027,12 +1098,13 @@ app.delete('/api/admin/users/:id', auth, adminOnly, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.get('/api/health', (req, res) => res.json({
-  ok: true, app: 'CIRCLE', version: '5.0.0', dbMode, permanent: dbMode === 'postgres', features: ['forgot-password','password-reset','carousel','drafts','scheduling','story-filters','story-stickers','gallery-reels','voice-messages','video-calls','hashtags','highlights'],
-  users: db ? db.users.length : 0, posts: db ? db.posts.length : 0,
-  comments: db ? db.comments.length : 0, messages: db && db.messages ? db.messages.length : 0, reels: db ? db.posts.filter(p=>p.type==='reel').length : 0
-}));
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'CIRCLE', version: '5.1.0' }));
 
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'Upload is too large' });
+  if (err instanceof SyntaxError) return res.status(400).json({ error: 'Invalid request data' });
+  console.error(err); return res.status(500).json({ error: 'Server error. Please try again.' });
+});
 app.get('*', (req, res) => {
   if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'API route not found' });
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
