@@ -1081,3 +1081,5 @@ label{position:relative}
 input[type="file"],input[type="file"].file-input{position:absolute!important;width:1px!important;height:1px!important;opacity:0!important;overflow:hidden!important;clip:rect(0 0 0 0)!important;clip-path:inset(50%)!important;white-space:nowrap!important;border:0!important;padding:0!important;margin:-1px!important;pointer-events:none}
 .create-pick{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}
 .toast{font-size:15.5px;padding:16px 26px;z-index:200}
+
+.create-status{font-size:13.5px;font-weight:650;color:var(--ink2);margin:10px 2px 0;line-height:1.45}

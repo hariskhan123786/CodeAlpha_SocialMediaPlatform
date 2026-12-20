@@ -17,7 +17,7 @@ Object.assign(ICONS, {
   camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
   gear: '<line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/>'
 });
-const CIRCLE_VERSION = '6.2.1';
+const CIRCLE_VERSION = '6.2.2';
 /* v6.2.1: Android WebView does not reliably open the gallery when a label
    points at a display:none file input. Inputs are now visually hidden but
    clickable (circle.css .file-input), and every label tap explicitly calls
@@ -30,6 +30,7 @@ document.addEventListener('click', function (e) {
   if (!input || input.type !== 'file' || e.target === input) return;
   e.preventDefault();
   toast('Opening gallery…');
+  if (typeof v7CreateStatus === 'function') v7CreateStatus('Gallery opening… choose a photo, then come back here.');
   input.click();
 }, true);
 const V7_VIDEO_MAX = 3 * 1024 * 1024;          // gallery video file cap (live body limit)
@@ -64,13 +65,19 @@ compressImageFile = async function (file, maxDim = 1280, targetChars = 620000) {
   if (!file) throw new Error('Please choose a photo first.');
   const name = String(file.name || '');
   const isHeic = /image\/(heic|heif)/i.test(file.type || '') || /\.(heic|heif)$/i.test(name);
-  if (!v7IsPhotoFile(file)) throw new Error('That file is not a photo. Please choose a JPG, PNG or WebP image.');
+  const knownNonPhoto = /^(video|audio|text)\//.test(file.type || '') || /^application\/(pdf|zip|msword|vnd\.)/.test(file.type || '') ||
+    /\.(mp4|mov|m4v|webm|3gp|mkv|avi|pdf|mp3|wav|zip|docx?)$/i.test(name);
+  if (knownNonPhoto) throw new Error('That file is not a photo. Please choose a JPG, PNG or WebP image.');
+  // Empty/unknown type or extension (common from Android galleries):
+  // fall through and let the decoder decide instead of rejecting silently.
   if (file.size > 30 * 1024 * 1024) throw new Error('That photo is very large (' + v7fmtMB(file.size) + '). Please choose a smaller photo.');
   let bmp = null, img = null, url = '';
   try {
     if (window.createImageBitmap) {
-      try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
-      catch (e) { try { bmp = await createImageBitmap(file); } catch (e2) { bmp = null; } }
+      const withTimeout = pr => Promise.race([pr, new Promise((_, rej) =>
+        setTimeout(() => rej(new Error('bitmap-timeout')), 12000))]);
+      try { bmp = await withTimeout(createImageBitmap(file, { imageOrientation: 'from-image' })); }
+      catch (e) { try { bmp = await withTimeout(createImageBitmap(file)); } catch (e2) { bmp = null; } }
     }
     if (!bmp) {
       url = URL.createObjectURL(file);
@@ -223,6 +230,7 @@ createPost = function () {
       <div class="create-preview" id="create-preview"></div>
       <div class="thumb-row" id="thumb-row"></div>
       <div class="create-error hidden" id="create-error" role="alert"></div>
+      <p class="create-status" id="create-status" role="status">Tap Photos or Video, then choose from your gallery.</p>
       <div class="create-progress hidden" id="create-progress"><div class="create-progress-bar" id="create-progress-bar"></div><span id="create-progress-text">Uploading…</span></div>
       <div class="create-pick-row">
         <label class="btn btn-accent create-pick" for="create-photo-input">${icon('image', 18)} Photos</label>
@@ -258,6 +266,10 @@ createPost = function () {
   </div>`);
   updCreatePreview();
 };
+function v7CreateStatus(msg) {
+  const el = $('#create-status');
+  if (el) el.textContent = msg;
+}
 function v7CreateError(msg) {
   if (!v7Create) return;
   v7Create.error = msg || '';
@@ -267,8 +279,16 @@ function v7CreateError(msg) {
 async function handleCreateFiles(input) {
   const files = [...(input.files || [])];
   input.value = '';
-  if (!files.length) { toast('No file selected. Tap Photos or Video to try again.'); return; }
-  if (!v7Create) return;
+  if (!files.length) {
+    toast('No photo came back from the gallery. Tap Photos and choose again.');
+    v7CreateStatus('No photo came back from the gallery. Tap Photos and choose again.');
+    v7CreateError('The gallery did not return a photo. Tap Photos and choose again — if it keeps happening, try a different photo.');
+    return;
+  }
+  if (!v7Create) { toast('Please open Create → Post again, then choose your photo.'); return; }
+  const first = files[0];
+  v7CreateStatus('Received: ' + (first.name || 'photo') + ' (' + v7fmtMB(first.size || 0) + ')' +
+    (files.length > 1 ? ' + ' + (files.length - 1) + ' more' : '') + ' — preview below.');
   toast(files.length + (files.length === 1 ? ' file selected — preview below.' : ' files selected — preview below.'));
   const videos = files.filter(v7IsVideoFile);
   const photos = files.filter(f => !v7IsVideoFile(f));
@@ -302,8 +322,21 @@ async function v7AddCreatePhotos(files) {
       item.dataUrl = await compressImageFile(batch[i], 1280, target);
       item.status = 'ready';
     } catch (e) {
-      item.status = 'error'; item.error = e.message;
-      v7CreateError(e.message + ' Remove it and choose the photo again to retry.');
+      // Fallback: a small original can be uploaded as-is.
+      let recovered = false;
+      try {
+        if (batch[i].size && batch[i].size <= 1400000) {
+          let raw = await v7ReadAsDataUrl(batch[i]);
+          // Android may return no MIME type: data:;base64,... — normalise.
+          if (/^data:;base64,/.test(raw)) raw = raw.replace('data:;base64,', 'data:image/jpeg;base64,');
+          if (/^data:image\//.test(raw)) { item.dataUrl = raw; item.status = 'ready'; recovered = true; }
+        }
+      } catch (e2) { /* fall through to visible error */ }
+      if (!recovered) {
+        item.status = 'error'; item.error = e.message;
+        v7CreateError(e.message + ' Remove it and choose the photo again to retry.');
+        v7CreateStatus('That photo could not be prepared. Remove it and choose another photo.');
+      }
     }
     if (!v7Create || !v7Create.items.includes(item)) return;
     updCreatePreview();
@@ -314,7 +347,8 @@ async function v7AddCreatePhotos(files) {
 async function v7SetCreateVideo(file) {
   if (!v7Create) return;
   const ext = (String(file.name || '').match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
-  const supported = /video\/(mp4|webm|quicktime|x-m4v|3gpp)/.test(file.type || '') || ['mp4', 'mov', 'm4v', 'webm', '3gp', '3gpp'].includes(ext);
+  const supported = /video\/(mp4|webm|quicktime|x-m4v|3gpp)/.test(file.type || '') ||
+    ['mp4', 'mov', 'm4v', 'webm', '3gp', '3gpp'].includes(ext) || (!file.type && !ext);
   v7Create.items.forEach(it => { if (it.blobUrl) URL.revokeObjectURL(it.blobUrl); });
   v7Create.items = [];
   v7Create.kind = 'video';
@@ -401,7 +435,8 @@ updCreatePreview = function () {
         ${items.map((it, i) => it.status === 'error'
           ? `<div class="preview-error-tile">${icon('image', 30)}<b>Could not open this photo</b><span>${esc(it.name)}</span>
              <button type="button" class="btn btn-ghost btn-sm" onclick="removePickedPhoto(${i})">Remove</button></div>`
-          : `<img src="${it.blobUrl || it.preview || it.dataUrl}" alt="Post preview ${i + 1}">`).join('')}
+          : `<img src="${it.blobUrl || it.preview || it.dataUrl}" alt="Post preview ${i + 1}"
+              onerror="if(this.dataset.fb!=='1'&&'${''}'!=='x'){this.dataset.fb='1';var u=(window.__v7ItemDataUrl||{})['${it.id}'];if(u)this.src=u;}">`).join('')}
       </div>
       ${items.length > 1 ? `<span class="car-count" id="car-count-create">1/${items.length}</span>
         <div class="car-dots" id="car-dots-create">${items.map((_, i) => `<i class="${i === 0 ? 'on' : ''}"></i>`).join('')}</div>` : ''}
@@ -423,6 +458,8 @@ updCreatePreview = function () {
       <span>Choose photos or a video from your gallery.</span></div>`;
     const row = $('#thumb-row'); if (row) row.innerHTML = '';
   }
+  window.__v7ItemDataUrl = {};
+  v7Create.items.forEach(it => { if (it.dataUrl) window.__v7ItemDataUrl[it.id] = it.dataUrl; });
   pickedPhotos = v7Create.items.filter(it => it.status === 'ready').map(it => it.dataUrl);
   const caption = ($('#create-caption') || {}).value || '';
   const canShare = !v7Create.busy && (ready || (!v7Create.kind && caption.trim().length > 0));
