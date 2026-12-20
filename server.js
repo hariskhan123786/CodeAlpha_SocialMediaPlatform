@@ -203,7 +203,7 @@ async function initDb() {
       pool = new Pool({
         connectionString: process.env.DATABASE_URL,
         ssl: { rejectUnauthorized: false },
-        max: 3
+        max: 8
       });
       // Parallel DDL: sequential CREATEs made every cold start crawl.
       await Promise.all([
@@ -312,12 +312,8 @@ async function persistNow() {
       }
       const newVersion = remoteVersion + 1;
       await client.query(
-        "INSERT INTO social_meta (key, value) VALUES ('version', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-        [String(newVersion)]
-      );
-      await client.query(
-        "INSERT INTO social_meta (key, value) VALUES ('updated_at', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-        [now()]
+        "INSERT INTO social_meta (key, value) VALUES ('version', $1), ('updated_at', $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        [String(newVersion), now()]
       );
       await client.query('COMMIT');
       dbVersion = newVersion;
