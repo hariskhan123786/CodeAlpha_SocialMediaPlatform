@@ -49,8 +49,9 @@ async function renderApp(){
     <div class="logo" style="font-size:17px">${logoMark}<span class="logo-word">CIRCLE</span></div>
     <div class="mobile-actions">
      ${themeToggleBtn()}
-     <button class="icon-btn" title="Notifications" onclick="go('notifications')">${icon('bell')}</button>
-     <button class="icon-btn" title="Settings" onclick="go('settings')">${icon('gear')}</button>
+     ${state.me&&state.me.role==='admin'?`<button class="icon-btn admin-top-btn" title="Admin" aria-label="Admin" onclick="go('admin')">${icon('shield')}</button>`:''}
+     <button class="icon-btn" title="Notifications" aria-label="Notifications" onclick="go('notifications')">${icon('bell')}</button>
+     <button class="icon-btn" title="Settings" aria-label="Settings" onclick="go('settings')">${icon('gear')}</button>
     </div>
    </div>
    <div id="view"></div>
@@ -478,6 +479,9 @@ async function renderSettings(){
    <button class="switch ${val?'on':''}" onclick="saveSetting('${key}',${!val},this)" aria-label="${label}"></button></div>`;
   const seg=(key,val,opts)=>`<div class="seg">${opts.map(([k,l])=>`<button class="${val===k?'on':''}" onclick="saveSetting('${key}','${k}')">${l}</button>`).join('')}</div>`;
   $('#settings-body').innerHTML=`
+  ${user.role==='admin'?`<div class="settings-card admin-entry-card"><div class="admin-entry-icon">${icon('shield',22)}</div>
+   <div class="admin-entry-copy"><h3>Admin dashboard</h3><p class="sub2">Moderate users, posts and reports, and check CIRCLE stats.</p></div>
+   <button class="btn btn-accent btn-sm admin-entry-btn" onclick="go('admin')">Open admin</button></div>`:''}
   <div class="settings-card"><h3>Profile</h3><p class="sub2">How people see you on CIRCLE.</p>
    <div style="display:flex;gap:14px;align-items:center;margin-bottom:16px">${avWrap(user,64)}
     <div><b style="font-size:17px">${esc(user.name)}</b><br><span style="color:var(--ink2)">@${esc(user.username)} · ${esc(user.email||'')}</span></div>

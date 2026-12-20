@@ -732,3 +732,40 @@ body.light .toast{background:#101418;color:#fff}
 }
 .person .meta button,.post-head .meta button{min-height:36px;padding:6px 2px;text-align:left}
 @media(max-width:820px){.profile-actions .btn{width:100%}.cover img{width:100%;height:100%;object-fit:cover;display:block}}
+
+/* ===== Mobile admin access (APK/phone) =====
+   Admin nav lived only in the desktop side nav, so phone/APK admins had
+   no way to open the dashboard. Shield button in the mobile top bar +
+   an Admin dashboard card at the top of Settings, admin role only. */
+.mobile-actions .admin-top-btn{color:var(--accent,#FF5A5F);background:color-mix(in srgb,var(--accent,#FF5A5F) 14%,transparent)}
+.admin-entry-card{display:flex;align-items:center;gap:14px;border-color:color-mix(in srgb,var(--accent,#FF5A5F) 45%,var(--line))}
+.admin-entry-icon{width:48px;height:48px;flex:none;border-radius:16px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(135deg,var(--accent,#FF5A5F),#14B8A6)}
+.admin-entry-icon svg{width:24px;height:24px}
+.admin-entry-copy{flex:1;min-width:0}
+.admin-entry-copy .sub2{margin-bottom:0}
+.admin-entry-btn{flex:none;min-height:44px}
+#admin-body .panel{overflow-wrap:anywhere}
+#admin-body .report-actions .btn{min-height:44px}
+@media(max-width:820px){
+  .mobile-actions{gap:4px}
+  .admin-entry-card{flex-wrap:wrap}
+  .admin-entry-btn{width:100%;justify-content:center;min-height:48px}
+  #admin-body .stat-grid{grid-template-columns:1fr 1fr;gap:10px}
+  #admin-body .stat-card{padding:15px 14px;border-radius:16px}
+  #admin-body .stat-card b{font-size:25px}
+  #admin-body .panel{padding:16px 14px}
+  #admin-body .admin-table{display:block;overflow-x:auto;white-space:nowrap;-webkit-overflow-scrolling:touch}
+  #admin-body .report-row{gap:10px}
+  #admin-body .report-actions{width:100%}
+  #admin-body .report-actions .btn{flex:1;justify-content:center}
+}
+@media(max-width:420px){
+  /* Admin top bar has 5 actions (saved/theme/admin/bell/settings):
+     keep every target tappable without pushing the logo off-screen. */
+  .mobile-actions .icon-btn,.mobile-actions .theme-toggle{width:40px;height:40px;min-width:40px;min-height:40px}
+  .mobile-top .logo-mark{width:32px;height:32px}
+}
+@media(max-width:380px){
+  .mobile-top .logo{letter-spacing:.06em}
+  .mobile-actions{gap:2px}
+}
