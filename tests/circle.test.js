@@ -47,10 +47,10 @@ before(async () => {
 });
 after(() => { if (server) server.kill(); if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); });
 
-test('health reports v6.1', async () => {
+test('health reports v6.2', async () => {
   const r = await api('/api/health');
   assert.strictEqual(r.data.ok, true);
-  assert.strictEqual(r.data.version, '6.1.0');
+  assert.strictEqual(r.data.version, '6.2.0');
 });
 
 test('auth: register, login, wrong password, short password', async () => {
@@ -337,4 +337,17 @@ test('DM + group reply quotes; reply to foreign message is dropped', async () =>
   assert.strictEqual(g2.data.message.replyTo.text, 'group hello');
   const thread = await api(`/api/messages/${b.user.id}`, { token: a.token });
   assert.ok(thread.data.messages.some(m => m.replyTo && m.replyTo.text === 'original message'));
+});
+
+test('post idempotency: retry with same clientId does not duplicate', async () => {
+  const u = await register('idemuser');
+  const body = { content: 'Idempotent hello', clientId: 'ctest123456' };
+  const first = await api('/api/posts', { method: 'POST', token: u.token, body });
+  assert.strictEqual(first.status, 201, JSON.stringify(first.data));
+  const retry = await api('/api/posts', { method: 'POST', token: u.token, body });
+  assert.strictEqual(retry.status, 200);
+  assert.strictEqual(retry.data.duplicate, true);
+  assert.strictEqual(retry.data.post.id, first.data.post.id);
+  const feed = await api('/api/feed?scope=all&limit=60', { token: u.token });
+  assert.strictEqual(feed.data.posts.filter(p => p.content === 'Idempotent hello').length, 1);
 });

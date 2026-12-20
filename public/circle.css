@@ -1070,3 +1070,8 @@ body.light .bottom-nav button.on{background:rgba(255,90,60,.1)}
 }
 .thumb-row{flex-wrap:wrap;overflow-x:visible}
 .thumb-note{flex:1 1 100%;padding-left:2px}
+/* v6.2 create pick row + finishing progress */
+.create-pick-row{display:flex;gap:10px}
+.create-pick-row .create-pick{flex:1}
+.create-progress-bar.finishing{animation:finishingPulse 1s ease-in-out infinite alternate}
+@keyframes finishingPulse{from{opacity:.55}to{opacity:1}}

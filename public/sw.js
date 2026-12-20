@@ -1,7 +1,7 @@
-/* CIRCLE service worker v12: Web Push notifications + offline shell fallback.
+/* CIRCLE service worker v13: Web Push notifications + offline shell fallback.
    Network-first so the APK/website never run stale JS after an update;
    the version bump + cache purge below clears any older cached shell. */
-const SW_VERSION = 'circle-v12';
+const SW_VERSION = 'circle-v13';
 self.addEventListener('install', event => { self.skipWaiting(); });
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
@@ -32,7 +32,12 @@ self.addEventListener('notificationclick', event => {
 });
 self.addEventListener('fetch', event => {
   // Network-first for pages/assets so users always get the latest CIRCLE;
-  // API/media requests are never cached by the worker.
+  // API/media requests are never cached by the worker. Offline fallback is
+  // ONLY for page navigations — serving cached HTML for a JS/CSS request
+  // would break the app with a syntax error.
   if (event.request.method !== 'GET' || event.request.url.includes('/api/')) return;
-  event.respondWith(fetch(event.request).catch(() => caches.match('/')));
+  event.respondWith(fetch(event.request).catch(() => {
+    if (event.request.mode === 'navigate') return caches.match('/');
+    return Response.error();
+  }));
 });

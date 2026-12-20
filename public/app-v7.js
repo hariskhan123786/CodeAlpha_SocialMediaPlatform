@@ -17,6 +17,7 @@ Object.assign(ICONS, {
   camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
   gear: '<line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/>'
 });
+const CIRCLE_VERSION = '6.2.0';
 const V7_VIDEO_MAX = 3 * 1024 * 1024;          // gallery video file cap (live body limit)
 const V7_PHOTOS_TOTAL_MAX = 4050000;            // base64 chars for all photos together
 const v7fmtMB = n => (n / 1048576).toFixed(n >= 10485760 ? 0 : 1) + ' MB';
@@ -106,8 +107,11 @@ function v7UploadJson(path, body, onProgress) {
     if (state.token) xhr.setRequestHeader('Authorization', 'Bearer ' + state.token);
     xhr.timeout = 120000;
     if (xhr.upload && onProgress) xhr.upload.onprogress = e => {
-      if (e.lengthComputable) onProgress(Math.min(99, Math.round(e.loaded / e.total * 100)));
+      // Cap at 90: the last stretch is server processing, shown separately
+      // as "Finishing up…" instead of sitting at 99% looking stuck.
+      if (e.lengthComputable) onProgress(Math.min(90, Math.round(e.loaded / e.total * 100)));
     };
+    if (xhr.upload && onProgress) xhr.upload.onload = () => onProgress(100);
     xhr.onload = () => {
       let data = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
@@ -206,8 +210,12 @@ createPost = function () {
       <div class="thumb-row" id="thumb-row"></div>
       <div class="create-error hidden" id="create-error" role="alert"></div>
       <div class="create-progress hidden" id="create-progress"><div class="create-progress-bar" id="create-progress-bar"></div><span id="create-progress-text">Uploading…</span></div>
-      <label class="btn btn-accent create-pick" for="create-file-input">${icon('image', 18)} Choose photos or video</label>
-      <input type="file" id="create-file-input" accept="image/*,video/*" multiple class="hidden" onchange="handleCreateFiles(this)">
+      <div class="create-pick-row">
+        <label class="btn btn-accent create-pick" for="create-photo-input">${icon('image', 18)} Photos</label>
+        <label class="btn btn-ghost create-pick" for="create-video-input">${icon('film', 18)} Video</label>
+      </div>
+      <input type="file" id="create-photo-input" accept="image/*" multiple class="hidden" onchange="handleCreateFiles(this)">
+      <input type="file" id="create-video-input" accept="video/*" class="hidden" onchange="handleCreateFiles(this)">
       <p class="create-hint">Up to 10 photos (carousel), or one video up to 3 MB (MP4, MOV or WebM). Preview shows instantly.</p>
       <div class="caption-row">${avatar(state.me, 38)}
         <textarea id="create-caption" rows="3" maxlength="1000" placeholder="Write a caption… #hashtags and @mentions work"
@@ -391,7 +399,7 @@ updCreatePreview = function () {
         ${i === 0 && items.length > 1 ? '<span class="thumb-badge">Cover</span>' : ''}
         <button type="button" class="thumb-x" aria-label="Remove photo" onclick="removePickedPhoto(${i})">×</button>
       </span>`).join('')
-      + (items.length < 10 ? `<label class="thumb thumb-add" for="create-file-input" title="Add more">${icon('plus', 20)}</label>` : '')
+      + (items.length < 10 ? `<label class="thumb thumb-add" for="create-photo-input" title="Add more">${icon('plus', 20)}</label>` : '')
       + (items.length > 1 ? '<span class="thumb-note">Swipe the preview · tap a thumbnail to make it the cover.</span>' : '');
   } else {
     el.innerHTML = `<div class="create-empty">${icon('image', 40)}
@@ -426,7 +434,9 @@ submitCreatePost = async function (mode) {
     return v7CreateError(v7Create.error || 'This video cannot be shared yet. Choose a video under 3 MB.');
   if (!caption && !readyPhotos.length && !isVideo)
     return v7CreateError('Add a photo or video, or write a caption first.');
+  if (!v7Create.clientId) v7Create.clientId = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   const body = {
+    clientId: v7Create.clientId,
     content: caption,
     images: isVideo ? (v7Create.video.poster ? [v7Create.video.poster] : []) : readyPhotos,
     imageUrl: isVideo ? (v7Create.video.poster || '') : (readyPhotos[0] || ''),
@@ -439,13 +449,19 @@ submitCreatePost = async function (mode) {
   if (prog) prog.classList.remove('hidden');
   updCreatePreview();
   try {
-    await v7UploadJson('/api/posts', body, pct => {
-      if (bar) bar.style.width = pct + '%';
-      if (ptxt) ptxt.textContent = (isVideo ? 'Uploading video… ' : 'Uploading… ') + pct + '%';
+    const created = await v7UploadJson('/api/posts', body, pct => {
+      if (pct >= 100) {
+        if (bar) { bar.style.width = '92%'; bar.classList.add('finishing'); }
+        if (ptxt) ptxt.textContent = 'Finishing up… saving your post';
+      } else {
+        if (bar) bar.style.width = pct + '%';
+        if (ptxt) ptxt.textContent = (isVideo ? 'Uploading video… ' : 'Uploading… ') + pct + '%';
+      }
     });
     if (bar) bar.style.width = '100%';
     if (ptxt) ptxt.textContent = 'Done';
     const kind = v7Create.kind;
+    if (created && created.post) window._v7JustPosted = created.post;
     v7ResetCreate();
     closeOverlay();
     if (status === 'draft') toast('Draft saved. Find it under Create → Drafts.');
@@ -540,11 +556,15 @@ submitReel = async function () {
   if (btn) { btn.disabled = true; btn.textContent = 'Publishing…'; }
   if (prog) prog.classList.remove('hidden');
   try {
+    if (!v7Reel.clientId) v7Reel.clientId = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
     await v7UploadJson('/api/posts', {
-      type: 'reel', videoUrl,
+      type: 'reel', clientId: v7Reel.clientId, videoUrl,
       content: ($('#reel-caption') || {}).value?.trim() || '',
       imageUrl: pickedPhoto || v7Reel.poster || ''
-    }, pct => { if (bar) bar.style.width = pct + '%'; if (ptxt) ptxt.textContent = 'Uploading reel… ' + pct + '%'; });
+    }, pct => {
+      if (pct >= 100) { if (bar) { bar.style.width = '92%'; bar.classList.add('finishing'); } if (ptxt) ptxt.textContent = 'Finishing up… saving your reel'; }
+      else { if (bar) bar.style.width = pct + '%'; if (ptxt) ptxt.textContent = 'Uploading reel… ' + pct + '%'; }
+    });
     closeOverlay(); toast('Reel published.'); go('reels');
   } catch (e) {
     v7Reel.busy = false;
@@ -819,6 +839,22 @@ renderFeed = async function () {
   document.querySelectorAll('.composer .tool').forEach(btn => {
     if (btn.textContent.includes('Photo post')) btn.innerHTML = icon('image') + '<span>Photo / video</span>';
   });
+  // A post that just succeeded must be visible at the top immediately, even
+  // if the feed refetch raced a slow/stale server instance.
+  const jp = window._v7JustPosted;
+  const list = $('#feed-list');
+  if (jp && list && state.feedScope === 'all') {
+    if (!document.getElementById('post-' + jp.id)) {
+      const empty = list.querySelector('.empty'); if (empty) empty.remove();
+      list.insertAdjacentHTML('afterbegin', postCard(jp, 0));
+    }
+    window._v7JustPosted = null;
+  }
+  if (list && list.querySelector('.empty h3') && list.textContent.includes('Could not load feed')
+      && !list.querySelector('.feed-retry')) {
+    list.querySelector('.empty').insertAdjacentHTML('beforeend',
+      '<button class="btn btn-accent btn-sm feed-retry" style="margin-top:14px" onclick="renderFeed()">Retry</button>');
+  }
   v7ObserveVideos(document);
 };
 /* Drafts: show video drafts properly. */
@@ -1430,3 +1466,38 @@ function v7CaptionChanged(el) {
   if (share) share.disabled = !can;
   if (draft) draft.disabled = !can;
 }
+
+/* ---------- v6.2: cache/update safety, version, resilient cards ---------- */
+// One bad post must never blank the whole feed.
+const _postCardV62 = postCard;
+postCard = function (p, i = 0) {
+  try { return _postCardV62(p, i); }
+  catch (e) { console.error('postCard failed', p && p.id, e); return ''; }
+};
+// Service worker: always check for a new version, reload once when it takes
+// over — this is what stops the APK/website running the old design forever.
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+    .then(reg => { reg.update().catch(() => {}); })
+    .catch(() => {});
+  let swReloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swReloaded) return;
+    try {
+      if (sessionStorage.getItem('circle_sw_reloaded') === CIRCLE_VERSION) return;
+      sessionStorage.setItem('circle_sw_reloaded', CIRCLE_VERSION);
+    } catch (e) {}
+    swReloaded = true;
+    location.reload();
+  });
+}
+// Visible version so Haris can confirm the new build is actually running.
+const _renderSettingsV62 = renderSettings;
+renderSettings = async function () {
+  await _renderSettingsV62();
+  const v = $('#view');
+  if (v && !v.querySelector('.circle-version')) {
+    v.insertAdjacentHTML('beforeend',
+      `<p class="circle-version" style="text-align:center;color:var(--ink2);font-size:13px;font-weight:700;padding:18px 0 8px">CIRCLE v${CIRCLE_VERSION}</p>`);
+  }
+};

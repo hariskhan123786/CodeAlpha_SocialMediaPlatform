@@ -53,7 +53,17 @@ const ipKey = (prefix) => (req) => prefix + ':' + (req.ip || 'unknown');
 const userKey = (prefix) => (req) => prefix + ':' + (req.user ? req.user.id : (req.ip || 'unknown'));
 app.use('/api', rateLimit({ windowMs: 10*60e3, max: 2000, key: ipKey('api') }));
 app.use(express.json({ limit: '14mb' }));
-app.use(express.static(path.join(__dirname, 'public')));
+// HTML + service worker must never be served stale (APK WebView kept running
+// the old version); versioned JS/CSS (?v=13) can cache briefly.
+app.use(express.static(path.join(__dirname, 'public'), {
+  setHeaders(res, filePath) {
+    if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    } else if (/\.(js|css)$/.test(filePath)) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+    }
+  }
+}));
 
 // ---------------- helpers ----------------
 function hashPassword(password) {
@@ -158,11 +168,24 @@ function rowId(name, row) {
   if (name === 'follows') return `${row.followerId}:${row.followingId}`;
   return 'h_' + crypto.createHash('sha256').update(JSON.stringify(row)).digest('hex').slice(0, 24);
 }
+// Cheap row fingerprint for change detection. Long strings (base64 photo/video
+// media, often MBs) are reduced to length + head/tail hash so snapshotOf does
+// not copy the whole media library into strings on every single write — that
+// made post/message saves crawl (upload stuck at 99%) as media accumulated.
+function rowFingerprint(row) {
+  return JSON.stringify(row, (k, v) => {
+    if (typeof v === 'string' && v.length > 512) {
+      return 'L' + v.length + ':' + crypto.createHash('sha256')
+        .update(v.slice(0, 256)).update(v.slice(-256)).digest('hex').slice(0, 16);
+    }
+    return v;
+  });
+}
 function snapshotOf(state) {
   const snap = {};
   for (const name of COLLECTIONS) {
     snap[name] = new Map();
-    for (const row of state[name] || []) snap[name].set(rowId(name, row), JSON.stringify(row));
+    for (const row of state[name] || []) snap[name].set(rowId(name, row), rowFingerprint(row));
   }
   return snap;
 }
@@ -182,27 +205,24 @@ async function initDb() {
         ssl: { rejectUnauthorized: false },
         max: 3
       });
-      for (const name of COLLECTIONS) {
-        await pool.query(
-          `CREATE TABLE IF NOT EXISTS social_${name} (id TEXT PRIMARY KEY, data JSONB NOT NULL)`
-        );
-      }
-      await pool.query(
-        'CREATE TABLE IF NOT EXISTS social_meta (key TEXT PRIMARY KEY, value TEXT)'
-      );
+      // Parallel DDL: sequential CREATEs made every cold start crawl.
+      await Promise.all([
+        ...COLLECTIONS.map(name => pool.query(
+          `CREATE TABLE IF NOT EXISTS social_${name} (id TEXT PRIMARY KEY, data JSONB NOT NULL)`)),
+        pool.query('CREATE TABLE IF NOT EXISTS social_meta (key TEXT PRIMARY KEY, value TEXT)')
+      ]);
       // Additive indexes on the JSONB payload (safe, idempotent).
-      for (const [tbl, field] of [['posts','authorId'],['comments','postId'],['comments','authorId'],['notifications','userId'],['messages','fromId'],['messages','toId'],['follows','followerId'],['follows','followingId'],['likes','postId'],['stories','authorId'],['reports','status'],['followRequests','toId']]) {
-        await pool.query(`CREATE INDEX IF NOT EXISTS idx_social_${tbl}_${field} ON social_${tbl} ((data->>'${field}'))`).catch(() => {});
-      }
+      await Promise.all([['posts','authorId'],['comments','postId'],['comments','authorId'],['notifications','userId'],['messages','fromId'],['messages','toId'],['follows','followerId'],['follows','followingId'],['likes','postId'],['stories','authorId'],['reports','status'],['followRequests','toId']]
+        .map(([tbl, field]) => pool.query(`CREATE INDEX IF NOT EXISTS idx_social_${tbl}_${field} ON social_${tbl} ((data->>'${field}'))`).catch(() => {})));
       const ver = await pool.query("SELECT value FROM social_meta WHERE key = 'version'");
       dbVersion = ver.rows.length ? (parseInt(ver.rows[0].value, 10) || 0) : 0;
       const counts = {};
       db = {};
-      for (const name of COLLECTIONS) {
+      await Promise.all(COLLECTIONS.map(async name => {
         const { rows } = await pool.query(`SELECT data FROM social_${name}`);
         db[name] = rows.map(r => r.data);
         counts[name] = rows.length;
-      }
+      }));
       dbMode = 'postgres';
       for (const name of COLLECTIONS) if (!Array.isArray(db[name])) db[name] = [];
       lastSnapshot = snapshotOf(db);
@@ -276,7 +296,7 @@ async function persistNow() {
         for (const name of COLLECTIONS) {
           upserts[name] = db[name].filter(row => {
             const id = rowId(name, row);
-            return !lastSnapshot || lastSnapshot[name].get(id) !== JSON.stringify(row);
+            return !lastSnapshot || lastSnapshot[name].get(id) !== rowFingerprint(row);
           });
           deletes[name] = lastSnapshot ? [...lastSnapshot[name].keys()].filter(id => !localSnap[name].has(id)) : [];
         }
@@ -285,7 +305,7 @@ async function persistNow() {
         const currentSnap = snapshotOf(db);
         const upserts = {}, deletes = {};
         for (const name of COLLECTIONS) {
-          upserts[name] = db[name].filter(row => !baseSnapshot || baseSnapshot[name].get(rowId(name, row)) !== JSON.stringify(row));
+          upserts[name] = db[name].filter(row => !baseSnapshot || baseSnapshot[name].get(rowId(name, row)) !== rowFingerprint(row));
           deletes[name] = baseSnapshot ? [...baseSnapshot[name].keys()].filter(id => !currentSnap[name].has(id)) : [];
         }
         await writeDiff(client, upserts, deletes);
@@ -347,16 +367,28 @@ async function refreshIfStale() {
     const v = rows.length ? (parseInt(rows[0].value, 10) || 0) : 0;
     if (v === dbVersion || persistBusy) return;
     const fresh = {};
-    for (const name of COLLECTIONS) {
+    await Promise.all(COLLECTIONS.map(async name => {
       const r = await pool.query(`SELECT data FROM social_${name}`);
       fresh[name] = r.rows.map(x => x.data);
-    }
+    }));
     if (persistBusy) return;
+    // Merge: fresh remote state + this instance's unsaved local changes.
+    // The old code REFUSED to refresh whenever local state differed from the
+    // snapshot (settings normalisation / lastSeen made that almost always),
+    // so an instance could serve a stale feed forever — new posts made via
+    // another instance never showed up.
     if (lastSnapshot) {
       const cur = snapshotOf(db);
       for (const name of COLLECTIONS) {
-        if (cur[name].size !== lastSnapshot[name].size) return;
-        for (const [id, json] of cur[name]) if (lastSnapshot[name].get(id) !== json) return;
+        const byId = new Map(fresh[name].map(r => [rowId(name, r), r]));
+        for (const id of lastSnapshot[name].keys()) {
+          if (!cur[name].has(id)) byId.delete(id); // locally deleted
+        }
+        for (const row of db[name]) {
+          const id = rowId(name, row);
+          if (lastSnapshot[name].get(id) !== cur[name].get(id)) byId.set(id, row); // locally changed/new
+        }
+        fresh[name] = [...byId.values()];
       }
     }
     db = fresh;
@@ -374,7 +406,7 @@ const ready = initDb().then(async () => {
     const adm = db.users.find(u => u.email && u.email.toLowerCase() === process.env.ADMIN_EMAIL.toLowerCase());
     if (adm && adm.role !== 'admin') { adm.role = 'admin'; await persist(); }
   }
-  if (!lastSnapshot) lastSnapshot = snapshotOf(db);
+  lastSnapshot = snapshotOf(db);
 });
 app.use('/api', async (req, res, next) => {
   try { await ready; await refreshIfStale(); next(); }
@@ -632,15 +664,11 @@ function isOnline(u) {
   if (t && Date.now() - t < 30000) return true;
   return !!u.lastSeenAt && (Date.now() - new Date(u.lastSeenAt).getTime() < 60000);
 }
-const lastSeenPersist = new Map();
 function heartbeat(user) {
+  // Presence is in-memory only. Persisting lastSeenAt every minute bumped the
+  // DB version constantly, forcing every other instance to reload the whole
+  // database (base64 media included) and slowing every write down.
   presence.set(user.id, Date.now());
-  const last = lastSeenPersist.get(user.id) || 0;
-  if (Date.now() - last > 60000) {
-    lastSeenPersist.set(user.id, Date.now());
-    user.lastSeenAt = now();
-    persist().catch(() => {});
-  }
 }
 function isBlockedBetween(a, b) {
   if (!a || !b) return false;
@@ -1046,7 +1074,14 @@ app.post('/api/posts', auth, rateLimit({ windowMs: 10*60e3, max: 60, key: userKe
   if (!content && !images.length && !videoUrl) return res.status(400).json({ error: 'Write something or add a photo' });
   if (content.length > 1000) return res.status(400).json({ error: 'Post is too long (max 1000 characters)' });
   const postImages = videoUrl ? images.slice(0, 1) : images; // video post: first image is the cover frame
-  const post = { id: uid(type === 'reel' ? 'r' : 'p'), authorId: req.user.id, content, imageUrl: postImages[0] || '', images: postImages, type, videoUrl, status, scheduledAt, location: String(req.body?.location || '').trim().slice(0, 80), createdAt: now() };
+  // Idempotency: a retry after a slow/timed-out upload returns the post that
+  // was already created instead of posting a duplicate.
+  const clientId = String(req.body?.clientId || '').slice(0, 64);
+  if (clientId) {
+    const existing = db.posts.find(p => p.authorId === req.user.id && p.clientId === clientId);
+    if (existing) return res.status(200).json({ post: publicPost(existing, req.user), duplicate: true });
+  }
+  const post = { id: uid(type === 'reel' ? 'r' : 'p'), authorId: req.user.id, content, imageUrl: postImages[0] || '', images: postImages, type, videoUrl, status, scheduledAt, location: String(req.body?.location || '').trim().slice(0, 80), createdAt: now(), ...(clientId ? { clientId } : {}) };
   db.posts.push(post);
   if (status === 'published') notifyMentions(content, req.user, post.id);
   await persist();
@@ -1867,7 +1902,7 @@ app.delete('/api/admin/users/:id', auth, adminOnly, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'CIRCLE', version: '6.1.0', database: dbMode }));
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'CIRCLE', version: '6.2.0', database: dbMode }));
 
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'Upload is too large' });
