@@ -15,9 +15,10 @@ Object.assign(ICONS, {
   chevronR: '<path d="m9 18 6-6-6-6"/>',
   arrowLeft: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
   camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
+  expand: '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
   gear: '<line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/>'
 });
-const CIRCLE_VERSION = '6.2.2';
+const CIRCLE_VERSION = '6.3.0';
 /* v6.2.1: Android WebView does not reliably open the gallery when a label
    points at a display:none file input. Inputs are now visually hidden but
    clickable (circle.css .file-input), and every label tap explicitly calls
@@ -33,7 +34,7 @@ document.addEventListener('click', function (e) {
   if (typeof v7CreateStatus === 'function') v7CreateStatus('Gallery opening… choose a photo, then come back here.');
   input.click();
 }, true);
-const V7_VIDEO_MAX = 3 * 1024 * 1024;          // gallery video file cap (live body limit)
+const V7_VIDEO_MAX = 25 * 1024 * 1024;         // chunked upload cap (server assembles pieces)
 const V7_PHOTOS_TOTAL_MAX = 4050000;            // base64 chars for all photos together
 const v7fmtMB = n => (n / 1048576).toFixed(n >= 10485760 ? 0 : 1) + ' MB';
 const v7fmtDur = s => { s = Math.max(0, Math.round(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
@@ -55,6 +56,51 @@ function v7IsVideoFile(f) {
 function v7IsPhotoFile(f) {
   return /^image\//.test(f.type || '') || /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp)$/i.test(f.name || '');
 }
+/* ---------- aspect ratio (v6.3) ----------
+   Media keeps its REAL ratio by default. The old CSS forced every photo and
+   video into 4:5 with object-fit:cover, so a 16:9 video was heavily cropped
+   and looked wrong. Now the container follows the media (or the ratio the
+   user picks: Original / 1:1 / 4:5 / 16:9) and nothing is ever stretched. */
+const V7_RATIOS = { original: 0, '1:1': 1, '4:5': 4 / 5, '16:9': 16 / 9 };
+function v7RatioValue(aspect, w, h) {
+  if (aspect && aspect !== 'original' && V7_RATIOS[aspect]) return V7_RATIOS[aspect];
+  if (w > 0 && h > 0) return Math.min(2.2, Math.max(0.42, w / h));
+  return 4 / 5;
+}
+function v7RatioStyle(aspect, w, h, maxH) {
+  const r = v7RatioValue(aspect, w, h);
+  const mh = maxH || '72dvh';
+  return `aspect-ratio:${r.toFixed(4)};width:min(100%,calc(${mh} * ${r.toFixed(4)}));margin-inline:auto`;
+}
+function v7RatioLabel(w, h) {
+  if (!w || !h) return '';
+  const r = w / h;
+  const known = [[9 / 16, '9:16'], [4 / 5, '4:5'], [1, '1:1'], [16 / 9, '16:9'], [3 / 4, '3:4'], [4 / 3, '4:3']];
+  for (const [v, l] of known) if (Math.abs(r - v) < 0.04) return l;
+  return w + '×' + h;
+}
+function v7ImageMeta(url) {
+  return new Promise(resolve => {
+    const im = new Image();
+    const t = setTimeout(() => resolve({ width: 0, height: 0 }), 6000);
+    im.onload = () => { clearTimeout(t); resolve({ width: im.naturalWidth, height: im.naturalHeight }); };
+    im.onerror = () => { clearTimeout(t); resolve({ width: 0, height: 0 }); };
+    im.src = url;
+  });
+}
+/* Detect HEVC inside MP4/MOV before upload: it saves fine but most Android
+   WebViews cannot decode it, which looked like "video post hota hai, play
+   nahi hota". H.264 (avc1) is the compatible codec. */
+async function v7VideoCodecIssue(file) {
+  try {
+    const buf = await file.slice(0, 262144).arrayBuffer();
+    const txt = new TextDecoder('latin1').decode(buf);
+    if ((txt.includes('hvc1') || txt.includes('hev1')) && !txt.includes('avc1')) return 'hevc';
+  } catch (e) {}
+  return '';
+}
+const V7_HEVC_MSG = 'This video uses the HEVC/H.265 codec, which most browsers cannot play. In your phone camera settings choose “Most compatible” / H.264, or convert the video to MP4 (H.264), then choose it again.';
+const V7_CODEC_MSG = 'This video could not be played here — its codec is not supported by the browser. Please choose an MP4 (H.264) or WebM video.';
 
 /* ---------- robust photo compression (never a blank preview) ----------
    Old version: no timeout, no size target, HEIC/large photos failed with a
@@ -137,7 +183,7 @@ function v7UploadJson(path, body, onProgress) {
       let data = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
       if (xhr.status >= 200 && xhr.status < 300) return resolve(data);
-      if (xhr.status === 413) return reject(new Error('This upload is too large for the server. Use fewer photos or a shorter video (under 3 MB), then tap Share again.'));
+      if (xhr.status === 413) return reject(new Error('This upload is too large for the server. Use fewer photos or a shorter video (under 25 MB), then tap Share again.'));
       reject(new Error(data.error || ('Upload failed (' + xhr.status + '). Please tap Share to try again.')));
     };
     xhr.onerror = () => reject(new Error('Network problem while uploading. Check your internet and tap Share to try again — your post is still here.'));
@@ -180,7 +226,7 @@ function v7VideoMeta(blobUrl) {
   return new Promise(resolve => {
     const v = document.createElement('video');
     v.muted = true; v.playsInline = true; v.preload = 'metadata';
-    const t = setTimeout(() => resolve({ duration: 0 }), 5000);
+    const t = setTimeout(() => resolve({ duration: 0, error: true }), 9000);
     v.onloadedmetadata = () => { clearTimeout(t); resolve({ duration: v.duration || 0, width: v.videoWidth, height: v.videoHeight }); };
     v.onerror = () => { clearTimeout(t); resolve({ duration: 0, error: true }); };
     v.src = blobUrl;
@@ -207,13 +253,13 @@ createMenu = function () {
 };
 
 /* ---------- create post: photos OR one video, instant preview ---------- */
-let v7Create = null; // {kind:'photos'|'video'|null, items:[], video:null, busy:false, error:''}
+let v7Create = null; // {kind:'photos'|'video'|null, items:[], video:null, ratio, busy, error}
 function v7ResetCreate() {
   if (v7Create) {
     (v7Create.items || []).forEach(it => { if (it.blobUrl) URL.revokeObjectURL(it.blobUrl); });
     if (v7Create.video && v7Create.video.blobUrl) URL.revokeObjectURL(v7Create.video.blobUrl);
   }
-  v7Create = { kind: null, items: [], video: null, busy: false, error: '' };
+  v7Create = { kind: null, items: [], video: null, ratio: 'original', busy: false, error: '' };
   pickedPhotos = [];
 }
 createPost = function () {
@@ -229,6 +275,12 @@ createPost = function () {
     <div class="create-body">
       <div class="create-preview" id="create-preview"></div>
       <div class="thumb-row" id="thumb-row"></div>
+      <div class="ratio-row hidden" id="ratio-row" role="group" aria-label="Post ratio">
+        <span class="ratio-label">Ratio</span>
+        ${[['original', 'Original'], ['1:1', 'Square 1:1'], ['4:5', 'Portrait 4:5'], ['16:9', 'Wide 16:9']]
+          .map(([k, l]) => `<button type="button" class="chip ratio-chip ${k === 'original' ? 'on' : ''}" data-ratio="${k}" onclick="v7SetRatio('${k}')">${l}</button>`).join('')}
+        <span class="ratio-size" id="ratio-size"></span>
+      </div>
       <div class="create-error hidden" id="create-error" role="alert"></div>
       <p class="create-status" id="create-status" role="status">Tap Photos or Video, then choose from your gallery.</p>
       <div class="create-progress hidden" id="create-progress"><div class="create-progress-bar" id="create-progress-bar"></div><span id="create-progress-text">Uploading…</span></div>
@@ -238,7 +290,7 @@ createPost = function () {
       </div>
       <input type="file" id="create-photo-input" accept="image/*" multiple class="file-input" onchange="handleCreateFiles(this)">
       <input type="file" id="create-video-input" accept="video/*" class="file-input" onchange="handleCreateFiles(this)">
-      <p class="create-hint">Up to 10 photos (carousel), or one video up to 3 MB (MP4, MOV or WebM). Preview shows instantly.</p>
+      <p class="create-hint">Up to 10 photos (carousel), or one video up to 25 MB (MP4 H.264 or WebM plays best; big videos upload in pieces with real progress). Preview shows instantly in the real ratio.</p>
       <div class="caption-row">${avatar(state.me, 38)}
         <textarea id="create-caption" rows="3" maxlength="1000" placeholder="Write a caption… #hashtags and @mentions work"
           oninput="v7CaptionChanged(this)"></textarea></div>
@@ -276,6 +328,19 @@ function v7CreateError(msg) {
   const el = $('#create-error');
   if (el) { el.textContent = v7Create.error; el.classList.toggle('hidden', !v7Create.error); }
 }
+function v7SetRatio(ratio) {
+  if (!v7Create || !V7_RATIOS.hasOwnProperty(ratio)) return;
+  v7Create.ratio = ratio;
+  document.querySelectorAll('.ratio-chip').forEach(c => c.classList.toggle('on', c.dataset.ratio === ratio));
+  updCreatePreview();
+}
+function v7CreateNaturalSize() {
+  if (!v7Create) return { width: 0, height: 0 };
+  if (v7Create.kind === 'video' && v7Create.video)
+    return { width: v7Create.video.width || 0, height: v7Create.video.height || 0 };
+  const first = v7Create.items[0];
+  return first ? { width: first.width || 0, height: first.height || 0 } : { width: 0, height: 0 };
+}
 async function handleCreateFiles(input) {
   const files = [...(input.files || [])];
   input.value = '';
@@ -311,7 +376,11 @@ async function v7AddCreatePhotos(files) {
   const target = Math.max(300000, Math.min(620000, Math.floor(V7_PHOTOS_TOTAL_MAX / Math.max(1, v7Create.items.length + batch.length))));
   const newItems = batch.map(f => ({
     id: 'it' + Math.random().toString(36).slice(2, 9), name: f.name || 'Photo',
-    blobUrl: URL.createObjectURL(f), dataUrl: '', status: 'preparing', error: ''
+    blobUrl: URL.createObjectURL(f), dataUrl: '', status: 'preparing', error: '', width: 0, height: 0
+  }));
+  newItems.forEach(it => v7ImageMeta(it.blobUrl).then(m => {
+    it.width = m.width; it.height = m.height;
+    if (v7Create && v7Create.items.includes(it)) updCreatePreview();
   }));
   v7Create.items.push(...newItems);
   v7CreateError('');
@@ -353,7 +422,7 @@ async function v7SetCreateVideo(file) {
   v7Create.items = [];
   v7Create.kind = 'video';
   const blobUrl = URL.createObjectURL(file);
-  v7Create.video = { name: file.name || 'Video', size: file.size, blobUrl, dataUrl: '', poster: '', duration: 0, status: 'preparing' };
+  v7Create.video = { name: file.name || 'Video', size: file.size, file, mime: file.type || 'video/mp4', blobUrl, dataUrl: '', poster: '', duration: 0, width: 0, height: 0, status: 'preparing' };
   v7CreateError('');
   updCreatePreview(); // instant video preview
   if (!supported) {
@@ -363,15 +432,28 @@ async function v7SetCreateVideo(file) {
   }
   if (file.size > V7_VIDEO_MAX) {
     v7Create.video.status = 'error';
-    v7CreateError('This video is ' + v7fmtMB(file.size) + ' — gallery videos must be under 3 MB so they upload reliably. Trim it, lower the quality in your gallery editor, or post it as a Reel with a video link.');
+    v7CreateError('This video is ' + v7fmtMB(file.size) + ' — gallery videos must be under 25 MB. Trim it or lower the quality in your gallery editor, then try again.');
     updCreatePreview(); return;
   }
-  const [meta, poster] = await Promise.all([v7VideoMeta(blobUrl), v7VideoPoster(blobUrl)]);
+  const [meta, poster, codecIssue] = await Promise.all([v7VideoMeta(blobUrl), v7VideoPoster(blobUrl), v7VideoCodecIssue(file)]);
   if (!v7Create || !v7Create.video || v7Create.video.blobUrl !== blobUrl) return;
   v7Create.video.duration = meta.duration || 0;
+  v7Create.video.width = meta.width || 0;
+  v7Create.video.height = meta.height || 0;
   v7Create.video.poster = poster || '';
+  if (codecIssue === 'hevc') {
+    v7Create.video.status = 'error';
+    v7CreateError(V7_HEVC_MSG);
+    updCreatePreview(); return;
+  }
+  if (meta.error || !meta.width || !meta.height) {
+    v7Create.video.status = 'error';
+    v7CreateError(V7_CODEC_MSG);
+    updCreatePreview(); return;
+  }
   try {
-    v7Create.video.dataUrl = await v7ReadAsDataUrl(file);
+    // Small videos ride in the post body; big ones upload in chunks at Share.
+    if (file.size <= 2800000) v7Create.video.dataUrl = await v7ReadAsDataUrl(file);
     v7Create.video.status = 'ready';
   } catch (e) {
     v7Create.video.status = 'error';
@@ -384,7 +466,9 @@ addPickedPhoto = function (url) {
   if (v7Create.kind === 'video') { v7Create.video = null; }
   v7Create.kind = 'photos';
   if (v7Create.items.length >= 10) return v7CreateError('Maximum 10 photos in one post.');
-  v7Create.items.push({ id: 'it' + Math.random().toString(36).slice(2, 9), name: 'Photo', blobUrl: '', dataUrl: url, preview: url, status: 'ready', error: '' });
+  const item = { id: 'it' + Math.random().toString(36).slice(2, 9), name: 'Photo', blobUrl: '', dataUrl: url, preview: url, status: 'ready', error: '', width: 0, height: 0 };
+  v7Create.items.push(item);
+  v7ImageMeta(url).then(m => { item.width = m.width; item.height = m.height; if (v7Create) updCreatePreview(); });
   v7CreateError('');
   updCreatePreview();
 };
@@ -413,13 +497,22 @@ function v7RemoveCreateVideo() {
 updCreatePreview = function () {
   const el = $('#create-preview');
   if (!el || !v7Create) return;
+  const nat = v7CreateNaturalSize();
+  const hasMedia = (v7Create.kind === 'video' && v7Create.video) || v7Create.items.length > 0;
+  el.className = 'create-preview' + (v7Create.ratio !== 'original' ? ' fit-cover' : ' fit-contain');
+  el.style.cssText = hasMedia ? v7RatioStyle(v7Create.ratio, nat.width, nat.height, '52dvh') : '';
+  const ratioRow = $('#ratio-row');
+  if (ratioRow) ratioRow.classList.toggle('hidden', !hasMedia);
+  const ratioSize = $('#ratio-size');
+  if (ratioSize) ratioSize.textContent = nat.width ? (v7RatioLabel(nat.width, nat.height) + ' · ' + nat.width + '×' + nat.height) : '';
   const share = $('#create-share'), draft = $('#create-draft');
   let ready = false;
   if (v7Create.kind === 'video' && v7Create.video) {
     const v = v7Create.video;
     ready = v.status === 'ready';
-    el.innerHTML = `<video src="${v.blobUrl}" controls playsinline muted loop autoplay preload="auto"></video>
-      <span class="car-count" style="left:12px;right:auto">${icon('film', 13)} Video${v.duration ? ' · ' + v7fmtDur(v.duration) : ''} · ${v7fmtMB(v.size)}</span>
+    el.innerHTML = `<video src="${v.blobUrl}" controls playsinline muted loop autoplay preload="auto"
+        onerror="v7PreviewVideoError()"></video>
+      <span class="car-count" style="left:12px;right:auto">${icon('film', 13)} Video${v.duration ? ' · ' + v7fmtDur(v.duration) : ''}${v.width ? ' · ' + v7RatioLabel(v.width, v.height) : ''} · ${v7fmtMB(v.size)}</span>
       <button type="button" class="preview-remove" aria-label="Remove video" onclick="v7RemoveCreateVideo()">${icon('x', 16)}</button>
       ${v.status === 'preparing' ? '<span class="preview-status">Preparing video…</span>' : ''}`;
     const row = $('#thumb-row');
@@ -466,6 +559,31 @@ updCreatePreview = function () {
   if (share) { share.disabled = !canShare; share.textContent = v7Create.busy ? 'Sharing…' : 'Share post'; }
   if (draft) draft.disabled = v7Create.busy || !canShare;
 };
+function v7PreviewVideoError() {
+  if (!v7Create || v7Create.kind !== 'video' || !v7Create.video) return;
+  if (v7Create.video.status === 'error') return;
+  v7Create.video.status = 'error';
+  v7CreateError(V7_CODEC_MSG);
+  const share = $('#create-share'); if (share) share.disabled = true;
+}
+/* Chunked upload: sends a big video in ~1.5MB pieces (real progress),
+   server assembles it. Returns the upload id for the post body. */
+async function v8ChunkedUpload(file, mime, onProgress) {
+  const init = await api('/api/uploads/init', { method: 'POST',
+    body: { name: file.name || 'Video', mime: mime || file.type || 'video/mp4', size: file.size } });
+  const chunkSize = init.chunkSize || 1536000;
+  const total = init.totalChunks;
+  for (let i = 0; i < total; i++) {
+    const slice = file.slice(i * chunkSize, Math.min(file.size, (i + 1) * chunkSize));
+    const buf = new Uint8Array(await slice.arrayBuffer());
+    let bin = '';
+    for (let j = 0; j < buf.length; j += 32768) bin += String.fromCharCode.apply(null, buf.subarray(j, j + 32768));
+    await api('/api/uploads/' + init.uploadId + '/chunk', { method: 'POST',
+      body: { index: i, data: btoa(bin) } });
+    if (onProgress) onProgress(Math.round(((i + 1) / total) * 100));
+  }
+  return init.uploadId;
+}
 submitCreatePost = async function (mode) {
   if (!v7Create || v7Create.busy) return;
   const caption = ($('#create-caption') || {}).value?.trim() || '';
@@ -484,24 +602,48 @@ submitCreatePost = async function (mode) {
   if (v7Create.items.some(it => it.status === 'error'))
     return v7CreateError('Remove the photo that could not be opened, then share.');
   if (isVideo && v7Create.video.status !== 'ready')
-    return v7CreateError(v7Create.error || 'This video cannot be shared yet. Choose a video under 3 MB.');
+    return v7CreateError(v7Create.error || 'This video cannot be shared yet. Choose a video under 25 MB.');
   if (!caption && !readyPhotos.length && !isVideo)
     return v7CreateError('Add a photo or video, or write a caption first.');
   if (!v7Create.clientId) v7Create.clientId = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  let finalPhotos = readyPhotos;
+  if (!isVideo && readyPhotos.length && window.v8BakePhotos) {
+    try { finalPhotos = await window.v8BakePhotos(readyPhotos, v7Create); } catch (e) { /* keep originals */ }
+  }
   const body = {
     clientId: v7Create.clientId,
     content: caption,
-    images: isVideo ? (v7Create.video.poster ? [v7Create.video.poster] : []) : readyPhotos,
-    imageUrl: isVideo ? (v7Create.video.poster || '') : (readyPhotos[0] || ''),
+    images: isVideo ? (v7Create.video.poster ? [v7Create.video.poster] : []) : finalPhotos,
+    imageUrl: isVideo ? (v7Create.video.poster || '') : (finalPhotos[0] || ''),
     videoUrl: isVideo ? v7Create.video.dataUrl : '',
+    aspect: v7Create.ratio || 'original',
+    mediaWidth: v7CreateNaturalSize().width || 0,
+    mediaHeight: v7CreateNaturalSize().height || 0,
+    duration: isVideo ? (v7Create.video.duration || 0) : 0,
     location: ($('#create-location') || {}).value?.trim() || '',
-    status, scheduledAt
+    status, scheduledAt,
+    musicTone: ($('#create-music-tone') || {}).value || '',
+    musicUrl: window._v8MusicDataUrl || '',
+    collabUsername: ($('#create-collab') || {}).value?.trim().replace(/^@/, '') || '',
+    hideLikes: !!($('#create-hide-likes') || {}).checked,
+    poll: ($('#create-poll-q') || {}).value?.trim() ? {
+      question: $('#create-poll-q').value.trim(),
+      options: [($('#create-poll-a') || {}).value || '', ($('#create-poll-b') || {}).value || '',
+        ($('#create-poll-c') || {}).value || ''].map(x => x.trim()).filter(Boolean)
+    } : null
   };
   v7Create.busy = true; v7CreateError('');
   const prog = $('#create-progress'), bar = $('#create-progress-bar'), ptxt = $('#create-progress-text');
   if (prog) prog.classList.remove('hidden');
   updCreatePreview();
   try {
+    if (isVideo && !v7Create.video.dataUrl && v7Create.video.file) {
+      body.videoUrl = '';
+      body.videoUploadId = await v8ChunkedUpload(v7Create.video.file, v7Create.video.mime, pct => {
+        if (bar) bar.style.width = Math.round(pct * 0.9) + '%';
+        if (ptxt) ptxt.textContent = 'Uploading video in pieces… ' + pct + '%';
+      });
+    }
     const created = await v7UploadJson('/api/posts', body, pct => {
       if (pct >= 100) {
         if (bar) { bar.style.width = '92%'; bar.classList.add('finishing'); }
@@ -532,7 +674,7 @@ submitCreatePost = async function (mode) {
   }
 };
 
-/* ---------- reel: instant preview, 3 MB guidance, progress ---------- */
+/* ---------- reel: instant preview, 25 MB chunked guidance, progress ---------- */
 let v7Reel = null;
 addReel = function () {
   v7Reel = { blobUrl: '', dataUrl: '', poster: '', size: 0, duration: 0, status: '', busy: false };
@@ -548,7 +690,7 @@ addReel = function () {
       <div class="create-progress hidden" id="reel-progress"><div class="create-progress-bar" id="reel-progress-bar"></div><span id="reel-progress-text">Uploading…</span></div>
       <label class="btn btn-accent create-pick" for="reel-file-input">${icon('film', 18)} Video from gallery</label>
       <input type="file" id="reel-file-input" accept="video/*" class="file-input" onchange="handleGalleryVideo(this)">
-      <p class="create-hint">Gallery videos up to 3 MB (MP4, MOV or WebM). Longer videos: paste a direct MP4/WebM link below.</p>
+      <p class="create-hint">Gallery videos up to 25 MB (uploaded in pieces with real progress) (MP4 H.264 or WebM plays best). Vertical 9:16 looks best; other ratios are letterboxed, never stretched.</p>
       <div class="field"><label>Or video link (MP4 / WebM)</label><input id="reel-video" placeholder="https://…/video.mp4"></div>
       <div class="field"><label>Cover photo (optional)</label>
         <label class="btn btn-ghost btn-sm" style="cursor:pointer">${icon('image', 15)} Choose cover
@@ -573,7 +715,7 @@ handleGalleryVideo = async function (input) {
   if (!v7IsVideoFile(file)) return v7ReelError('Please select a video file (MP4, MOV or WebM).');
   if (v7Reel.blobUrl) URL.revokeObjectURL(v7Reel.blobUrl);
   const blobUrl = URL.createObjectURL(file);
-  v7Reel = { blobUrl, dataUrl: '', poster: '', size: file.size, duration: 0, status: 'preparing', busy: false };
+  v7Reel = { blobUrl, dataUrl: '', poster: '', size: file.size, file, mime: file.type || 'video/mp4', duration: 0, width: 0, height: 0, status: 'preparing', busy: false };
   v7ReelError('');
   const el = $('#reel-preview');
   if (el) el.innerHTML = `<video src="${blobUrl}" controls playsinline muted loop autoplay preload="auto"></video>
@@ -583,14 +725,18 @@ handleGalleryVideo = async function (input) {
   if (!supported) { v7Reel.status = 'error'; return v7ReelError('This video format cannot play in CIRCLE. Please choose an MP4, MOV or WebM video.'); }
   if (file.size > V7_VIDEO_MAX) {
     v7Reel.status = 'error';
-    return v7ReelError('This video is ' + v7fmtMB(file.size) + ' — gallery videos must be under 3 MB. Trim it, lower the quality, or paste a direct video link instead.');
+    return v7ReelError('This video is ' + v7fmtMB(file.size) + ' — gallery videos must be under 25 MB. Trim it, lower the quality, or paste a direct video link instead.');
   }
-  const [meta, poster] = await Promise.all([v7VideoMeta(blobUrl), v7VideoPoster(blobUrl)]);
+  const [meta, poster, codecIssue] = await Promise.all([v7VideoMeta(blobUrl), v7VideoPoster(blobUrl), v7VideoCodecIssue(file)]);
   if (!v7Reel || v7Reel.blobUrl !== blobUrl) return;
   v7Reel.duration = meta.duration || 0;
+  v7Reel.width = meta.width || 0;
+  v7Reel.height = meta.height || 0;
   v7Reel.poster = poster || '';
+  if (codecIssue === 'hevc') { v7Reel.status = 'error'; return v7ReelError(V7_HEVC_MSG); }
+  if (meta.error || !meta.width || !meta.height) { v7Reel.status = 'error'; return v7ReelError(V7_CODEC_MSG); }
   try {
-    v7Reel.dataUrl = await v7ReadAsDataUrl(file);
+    if (file.size <= 2800000) v7Reel.dataUrl = await v7ReadAsDataUrl(file);
     pickedVideo = v7Reel.dataUrl;
     v7Reel.status = 'ready';
     toast('Video ready. Tap Publish reel.');
@@ -601,8 +747,8 @@ submitReel = async function () {
   const link = ($('#reel-video') || {}).value?.trim() || '';
   const videoUrl = v7Reel.dataUrl || link;
   if (v7Reel.status === 'preparing') return v7ReelError('Please wait a moment — your video is still preparing.');
-  if (v7Reel.status === 'error' && !link) return v7ReelError('Choose a video under 3 MB, or paste a direct video link.');
-  if (!videoUrl) return v7ReelError('Select a video from your gallery or paste a video link.');
+  if (v7Reel.status === 'error' && !link) return v7ReelError('Choose a video under 25 MB, or paste a direct video link.');
+  if (!videoUrl && !(v7Reel.file && v7Reel.status === 'ready')) return v7ReelError('Select a video from your gallery or paste a video link.');
   v7Reel.busy = true;
   const btn = $('#reel-share');
   const prog = $('#reel-progress'), bar = $('#reel-progress-bar'), ptxt = $('#reel-progress-text');
@@ -610,9 +756,17 @@ submitReel = async function () {
   if (prog) prog.classList.remove('hidden');
   try {
     if (!v7Reel.clientId) v7Reel.clientId = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    let reelUploadId = '';
+    if (!link && !v7Reel.dataUrl && v7Reel.file) {
+      reelUploadId = await v8ChunkedUpload(v7Reel.file, v7Reel.mime, pct => {
+        if (bar) bar.style.width = Math.round(pct * 0.9) + '%';
+        if (ptxt) ptxt.textContent = 'Uploading reel in pieces… ' + pct + '%';
+      });
+    }
     await v7UploadJson('/api/posts', {
-      type: 'reel', clientId: v7Reel.clientId, videoUrl,
-      content: ($('#reel-caption') || {}).value?.trim() || '',
+      type: 'reel', clientId: v7Reel.clientId, videoUrl: reelUploadId ? '' : videoUrl, videoUploadId: reelUploadId,
+      mediaWidth: v7Reel.width || 0, mediaHeight: v7Reel.height || 0, duration: v7Reel.duration || 0,
+      content: ($('#reel-caption') || {}).value?.trim() || '', reelEdit: window.v8ReelEdit || null,
       imageUrl: pickedPhoto || v7Reel.poster || ''
     }, pct => {
       if (pct >= 100) { if (bar) { bar.style.width = '92%'; bar.classList.add('finishing'); } if (ptxt) ptxt.textContent = 'Finishing up… saving your reel'; }
@@ -716,7 +870,14 @@ submitStory = async function () {
       imageUrl, caption: ($('#story-caption') || {}).value || '',
       filter: storyFilter, sticker: storySticker,
       stickerText: ($('#story-sticker-text') || {}).value || '',
-      audience: ($('#story-audience') || {}).value || 'everyone' } });
+      audience: ($('#story-audience') || {}).value || 'everyone',
+      poll: ($('#story-poll-q') || {}).value?.trim() ? {
+        question: $('#story-poll-q').value.trim(),
+        options: [($('#story-poll-a') || {}).value || '', ($('#story-poll-b') || {}).value || ''].map(x => x.trim()).filter(Boolean)
+      } : null,
+      question: ($('#story-question') || {}).value?.trim() ? { prompt: $('#story-question').value.trim() } : null,
+      tone: ($('#story-tone') || {}).value || '',
+      publishAt: ($('#story-schedule') || {}).value ? new Date($('#story-schedule').value).toISOString() : null } });
     closeOverlay(); toast('Story published for 24 hours.');
     if (state.view === 'feed') loadStories();
   } catch (e) {
@@ -727,27 +888,73 @@ submitStory = async function () {
 
 /* ---------- feed post card: video player, heart burst, comments preview ---------- */
 function v7VideoHtml(p) {
-  return `<div class="post-img post-video" id="pv-${p.id}">
+  const style = v7RatioStyle(p.aspect, p.mediaWidth, p.mediaHeight, '72dvh');
+  const fit = p.aspect && p.aspect !== 'original' ? 'fit-cover' : 'fit-contain';
+  return `<div class="post-img post-video ${fit}" id="pv-${p.id}" style="${style}" ${p.aspect && p.aspect !== 'original' ? 'data-ratio-locked="1"' : ''}>
     <video class="feed-video" src="${esc(p.videoUrl)}" poster="${esc(p.imageUrl || '')}"
       muted loop playsinline preload="metadata" onclick="v7VidTap(event,'${p.id}')"
-      ondblclick="v7MediaDbl('${p.id}',this)"></video>
-    <span class="video-badge">${icon('film', 13)} ${p.type === 'reel' ? 'Reel' : 'Video'}</span>
+      ondblclick="v7MediaDbl('${p.id}',this)"
+      onloadedmetadata="v7VidMeta('${p.id}',this)" onerror="v7VidError('${p.id}')"></video>
+    <span class="video-badge">${icon('film', 13)} ${p.type === 'reel' ? 'Reel' : 'Video'}${p.duration ? ' · ' + v7fmtDur(p.duration) : ''}</span>
+    <span class="video-loading" aria-hidden="true"><i></i></span>
     <button type="button" class="video-center-play" aria-label="Play video" onclick="v7VidToggle('${p.id}')">${icon('play', 30)}</button>
+    <div class="video-error hidden" role="alert">
+      <b>This video cannot play here</b>
+      <span>Its codec may not be supported by this browser. MP4 (H.264) or WebM plays best.</span>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="v7VidRetry('${p.id}')">Retry</button>
+    </div>
     <div class="video-controls">
-      <button type="button" class="vc-btn vc-play" aria-label="Play or pause" onclick="v7VidToggle('${p.id}')">${icon('pause', 17)}</button>
+      <button type="button" class="vc-btn vc-play" aria-label="Play or pause" onclick="v7VidToggle('${p.id}')">${icon('play', 17)}</button>
       <input type="range" class="vc-seek" min="0" max="100" value="0" step="0.1" aria-label="Seek"
         oninput="v7VidSeek('${p.id}',this)">
       <span class="vc-time">0:00</span>
       <button type="button" class="vc-btn vc-mute" aria-label="Sound on or off" onclick="v7VidMute('${p.id}')">${icon('volumeX', 17)}</button>
+      <button type="button" class="vc-btn vc-full" aria-label="Full screen" onclick="v7VidFull('${p.id}')">${icon('expand', 16)}</button>
     </div>
     <span class="heart-burst" aria-hidden="true">${icon('heart', 84)}</span>
   </div>`;
+}
+function v7VidMeta(id, v) {
+  // Older posts have no stored dimensions: size the container from the real
+  // video once metadata arrives, so 16:9 stays wide and 9:16 stays tall.
+  const wrap = document.getElementById('pv-' + id);
+  if (wrap && v.videoWidth && v.videoHeight && !wrap.dataset.ratioLocked) {
+    wrap.style.cssText = v7RatioStyle('original', v.videoWidth, v.videoHeight, '72dvh');
+  }
+  v7VidSync(id);
+}
+function v7VidError(id) {
+  const wrap = document.getElementById('pv-' + id); if (!wrap) return;
+  wrap.classList.add('has-error');
+  const err = wrap.querySelector('.video-error');
+  if (err) err.classList.remove('hidden');
+  v7VidSync(id);
+}
+function v7VidRetry(id) {
+  const wrap = document.getElementById('pv-' + id); if (!wrap) return;
+  const v = wrap.querySelector('video'); if (!v) return;
+  wrap.classList.remove('has-error');
+  const err = wrap.querySelector('.video-error');
+  if (err) err.classList.add('hidden');
+  const src = v.getAttribute('src');
+  v.removeAttribute('src'); v.load();
+  v.src = src; v.load();
+  v.play().catch(() => v7VidSync(id));
+}
+function v7VidFull(id) {
+  const v = v7VidEl(id); if (!v) return;
+  const wrap = document.getElementById('pv-' + id);
+  const target = wrap || v;
+  if (target.requestFullscreen) target.requestFullscreen().catch(() => { if (v.webkitEnterFullscreen) v.webkitEnterFullscreen(); });
+  else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
+  if (v.paused) v.play().catch(() => {});
 }
 function v7VidEl(id) { const w = document.getElementById('pv-' + id); return w ? w.querySelector('video') : null; }
 function v7VidSync(id) {
   const wrap = document.getElementById('pv-' + id); if (!wrap) return;
   const v = wrap.querySelector('video'); if (!v) return;
   wrap.classList.toggle('is-playing', !v.paused);
+  wrap.classList.toggle('is-loading', v.readyState < 3 && !v.paused && !wrap.classList.contains('has-error'));
   const playBtn = wrap.querySelector('.vc-play');
   if (playBtn) playBtn.innerHTML = icon(v.paused ? 'play' : 'pause', 17);
   const muteBtn = wrap.querySelector('.vc-mute');
@@ -759,7 +966,16 @@ function v7VidSync(id) {
 }
 function v7VidToggle(id) {
   const v = v7VidEl(id); if (!v) return;
-  if (v.paused) v.play().catch(() => {}); else v.pause();
+  if (v.paused) {
+    document.querySelectorAll('video.feed-video, .reel-card video').forEach(o => { if (o !== v && !o.paused) o.pause(); });
+    if (v.readyState === 0) v.load();
+    const wrap = document.getElementById('pv-' + id);
+    if (wrap) wrap.classList.add('is-loading');
+    v.play().then(() => v7VidSync(id)).catch(() => {
+      // Autoplay/codec failure must be visible, not a silent dead tap.
+      if (v.error) v7VidError(id); else v7VidSync(id);
+    });
+  } else v.pause();
   setTimeout(() => v7VidSync(id), 60);
 }
 function v7VidMute(id) {
@@ -820,16 +1036,17 @@ toggleLike = async function (id, btn) {
 const v7VideoObserver = ('IntersectionObserver' in window) ? new IntersectionObserver(entries => {
   for (const en of entries) {
     const v = en.target;
-    if (en.intersectionRatio >= 0.55) { v.play().catch(() => {}); }
+    if (en.intersectionRatio >= 0.35) { if (v.readyState === 0) v.load(); v.play().catch(() => v7VidSync(idFromVideo(v))); }
     else if (!v.paused) v.pause();
   }
-}, { threshold: [0, 0.55] }) : null;
+}, { threshold: [0, 0.35, 0.6] }) : null;
+function idFromVideo(v) { return ((v.closest('.post-video') || {}).id || '').replace('pv-', ''); }
 function v7ObserveVideos(root) {
   if (!v7VideoObserver) return;
   (root || document).querySelectorAll('video.feed-video:not([data-v7-obs])').forEach(v => {
     v.dataset.v7Obs = '1';
     const id = (v.closest('.post-video') || {}).id?.replace('pv-', '');
-    ['play', 'pause', 'timeupdate', 'loadedmetadata', 'volumechange'].forEach(ev =>
+    ['play', 'pause', 'timeupdate', 'loadedmetadata', 'volumechange', 'waiting', 'canplay', 'error'].forEach(ev =>
       v.addEventListener(ev, () => v7VidSync(id)));
     v7VideoObserver.observe(v);
   });
@@ -842,13 +1059,22 @@ if ('MutationObserver' in window) {
     }
   }).observe(document.documentElement, { childList: true, subtree: true });
 }
+function v7ImgMeta(img) {
+  const wrap = img.closest('.post-img');
+  if (wrap && img.naturalWidth && img.naturalHeight && !wrap.dataset.ratioLocked
+      && wrap.classList.contains('fit-contain')) {
+    wrap.style.cssText = v7RatioStyle('original', img.naturalWidth, img.naturalHeight, '72dvh');
+  }
+}
 postCard = function (p, i = 0) {
   const a = p.author || {};
   const imgs = (p.images && p.images.length) ? p.images : (p.imageUrl ? [p.imageUrl] : []);
   let media = '';
+  const mediaStyle = v7RatioStyle(p.aspect, p.mediaWidth, p.mediaHeight, '72dvh');
+  const mediaFit = p.aspect && p.aspect !== 'original' ? 'fit-cover' : 'fit-contain';
   if (p.videoUrl) media = v7VideoHtml(p);
-  else if (imgs.length === 1) media = `<div class="post-img"><img src="${esc(imgs[0])}" alt="Post photo" loading="lazy" ondblclick="v7MediaDbl('${p.id}',this)"><span class="heart-burst" aria-hidden="true">${icon('heart', 84)}</span></div>`;
-  else if (imgs.length > 1) media = `<div class="post-img carousel" id="car-${p.id}">
+  else if (imgs.length === 1) media = `<div class="post-img ${mediaFit}" style="${mediaStyle}" ${p.aspect && p.aspect !== 'original' ? 'data-ratio-locked="1"' : ''}><img src="${esc(imgs[0])}" alt="Post photo" loading="lazy" onload="v7ImgMeta(this)" ondblclick="v7MediaDbl('${p.id}',this)"><span class="heart-burst" aria-hidden="true">${icon('heart', 84)}</span></div>`;
+  else if (imgs.length > 1) media = `<div class="post-img carousel ${mediaFit}" id="car-${p.id}" style="${mediaStyle}" ${p.aspect && p.aspect !== 'original' ? 'data-ratio-locked="1"' : ''}>
       <div class="car-track" onscroll="carDots('${p.id}',this)">${imgs.map(u =>
         `<img src="${esc(u)}" alt="Post photo" loading="lazy" ondblclick="v7MediaDbl('${p.id}',this)">`).join('')}</div>
       <span class="car-count">1/${imgs.length}</span>
@@ -1376,6 +1602,107 @@ sendGroupPhoto = async function (groupId, input) {
 const _toggleVoiceRecordV7 = toggleVoiceRecord;
 /* (toggleVoiceRecord already appends via msgBubble, which is now v7.) */
 
+/* Explore/profile tap: open the post and make its video actually play. */
+openExplorePost = function (id) {
+  const p = (window._explorePosts || []).find(x => x.id === id);
+  const box = $('#explore-post');
+  if (p && box) {
+    box.innerHTML = postCard(p);
+    box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    v7ObserveVideos(box);
+    const v = box.querySelector('video.feed-video');
+    if (v) setTimeout(() => { v.muted = true; v.play().catch(() => {}); }, 350);
+  }
+};
+/* Reel player: reliable playback, tap play/pause, mute + fullscreen,
+   letterboxed (contain) inside a true 9:16 card — never stretched. */
+reelCardHtml = function (p) {
+  return `<article class="reel-card" id="post-${p.id}">
+    <video src="${esc(p.videoUrl)}" poster="${esc(p.imageUrl || '')}" playsinline loop muted preload="metadata"
+      onclick="v7ReelTap(this)" onerror="v7ReelError(this)"></video>
+    <span class="video-loading" aria-hidden="true"><i></i></span>
+    <button type="button" class="video-center-play reel-center-play" aria-label="Play reel" onclick="v7ReelToggle(this)">${icon('play', 30)}</button>
+    <div class="video-error hidden" role="alert"><b>This reel cannot play here</b>
+      <span>Its codec may not be supported. MP4 (H.264) or WebM plays best.</span></div>
+    <div class="reel-controls">
+      <button type="button" class="vc-btn" aria-label="Sound on or off" onclick="v7ReelMute(this)">${icon('volumeX', 17)}</button>
+      <button type="button" class="vc-btn" aria-label="Full screen" onclick="v7ReelFull(this)">${icon('expand', 16)}</button>
+    </div>
+    <div class="reel-actions">
+     <button class="${p.likedByMe ? 'liked' : ''}" title="Like" onclick="toggleLike('${p.id}',this)">${icon('heart')}</button>
+     <button title="Comments" onclick="reelComments('${p.id}')">${icon('comment')}</button>
+     <button title="Share" onclick="sharePost('${p.id}')">${icon('send')}</button>
+     <button class="${p.bookmarkedByMe ? 'saved' : ''}" title="Save" onclick="toggleBookmark('${p.id}',this)">${icon('bookmark')}</button>
+     ${p.isMine ? '' : `<button title="Report" onclick="reportContent('post','${p.id}')">${icon('flag')}</button>`}
+    </div>
+    <div class="reel-ui">
+     <div style="display:flex;gap:10px;align-items:center;margin-bottom:9px">${avatar(p.author, 40)}<b>@${esc(p.author?.username || '')}</b>${p.author?.verified ? verifiedBadge : ''}
+      ${p.author && !p.author.isMe && !p.author.isFollowing ? `<button class="follow-btn" onclick="toggleFollow('${p.author.id}',this)">${p.author.followRequested ? 'Requested' : 'Follow'}</button>` : ''}</div>
+     <p style="line-height:1.55">${richText(p.content || '')}</p>
+     <small style="opacity:.85">♥ <span id="lc-${p.id}">${p.likesCount}</span> · 💬 <span id="cc-${p.id}">${p.commentsCount}</span> · ${timeAgo(p.createdAt)}${p.duration ? ' · ' + v7fmtDur(p.duration) : ''} · tap video to play/pause</small>
+     <div class="comments" id="comments-${p.id}" style="background:rgba(10,14,20,.72);border-radius:16px;padding:12px"></div>
+    </div></article>`;
+};
+function v7ReelVideo(el) { const c = el.closest('.reel-card'); return c ? c.querySelector('video') : null; }
+function v7ReelSync(card) {
+  if (!card) return;
+  const v = card.querySelector('video'); if (!v) return;
+  card.classList.toggle('is-playing', !v.paused);
+  card.classList.toggle('is-loading', v.readyState < 3 && !v.paused);
+}
+function v7ReelToggle(btn) {
+  const v = v7ReelVideo(btn); if (!v) return;
+  if (v.paused) {
+    document.querySelectorAll('video.feed-video, .reel-card video').forEach(o => { if (o !== v && !o.paused) o.pause(); });
+    if (v.readyState === 0) v.load();
+    v.play().then(() => v7ReelSync(btn.closest('.reel-card')))
+      .catch(() => { if (v.error) v7ReelError(v); v7ReelSync(btn.closest('.reel-card')); });
+  } else v.pause();
+  setTimeout(() => v7ReelSync(btn.closest('.reel-card')), 60);
+}
+function v7ReelTap(v) { v7ReelToggle(v); }
+function v7ReelMute(btn) {
+  const v = v7ReelVideo(btn); if (!v) return;
+  v.muted = !v.muted;
+  btn.innerHTML = icon(v.muted ? 'volumeX' : 'volume', 17);
+  toast(v.muted ? 'Muted' : 'Sound on');
+  if (!v.muted && v.paused) v.play().catch(() => {});
+}
+function v7ReelFull(btn) {
+  const card = btn.closest('.reel-card'); const v = v7ReelVideo(btn);
+  if (card && card.requestFullscreen) card.requestFullscreen().catch(() => {});
+  else if (v && v.webkitEnterFullscreen) v.webkitEnterFullscreen();
+  if (v && v.paused) v.play().catch(() => {});
+}
+function v7ReelError(v) {
+  const card = v.closest('.reel-card'); if (!card) return;
+  card.classList.add('has-error');
+  const err = card.querySelector('.video-error');
+  if (err) err.classList.remove('hidden');
+  v7ReelSync(card);
+}
+observeReels = function () {
+  if (reelsObserver) reelsObserver.disconnect();
+  reelsObserver = new IntersectionObserver(entries => {
+    for (const en of entries) {
+      const video = en.target.querySelector('video');
+      if (!video) continue;
+      if (en.intersectionRatio >= 0.45) {
+        if (video.readyState === 0) video.load();
+        video.play().then(() => v7ReelSync(en.target)).catch(() => v7ReelSync(en.target));
+      } else { video.pause(); v7ReelSync(en.target); }
+    }
+  }, { threshold: [0, 0.45, 0.7] });
+  document.querySelectorAll('.reel-card').forEach(c => {
+    const v = c.querySelector('video');
+    if (v && !v.dataset.v7ReelObs) {
+      v.dataset.v7ReelObs = '1';
+      ['play', 'pause', 'waiting', 'canplay'].forEach(ev => v.addEventListener(ev, () => v7ReelSync(c)));
+    }
+    reelsObserver.observe(c);
+  });
+};
+
 /* ---------- explore: video tiles with play badge + stats overlay ---------- */
 let v7ExploreTab = 'all';
 renderExplore = async function () {
@@ -1400,7 +1727,7 @@ renderExplore = async function () {
         : `<span class="explore-text-tile">${esc((p.content || '').slice(0, 90))}</span>`;
       return `<button class="explore-tile" onclick="openExplorePost('${p.id}')" aria-label="Open post by ${esc(p.author?.username || '')}">
         ${thumb}
-        ${isVideo ? `<span class="tile-badge">${icon('play', 13)}${p.type === 'reel' ? ' Reel' : ' Video'}</span>` : ''}
+        ${isVideo ? `<span class="tile-badge">${icon('play', 13)}${p.type === 'reel' ? ' Reel' : ' Video'}${p.duration ? ' · ' + v7fmtDur(p.duration) : ''}</span>` : ''}
         ${multi ? `<span class="tile-badge">${icon('layers', 13)} ${p.images.length}</span>` : ''}
         <span class="cap">@${esc(p.author?.username || '')} · ♥ ${p.likesCount} · 💬 ${p.commentsCount}</span>
       </button>`;

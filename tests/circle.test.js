@@ -47,10 +47,10 @@ before(async () => {
 });
 after(() => { if (server) server.kill(); if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); });
 
-test('health reports v6.2.2', async () => {
+test('health reports v6.3.0', async () => {
   const r = await api('/api/health');
   assert.strictEqual(r.data.ok, true);
-  assert.strictEqual(r.data.version, '6.2.2');
+  assert.strictEqual(r.data.version, '6.3.0');
 });
 
 test('auth: register, login, wrong password, short password', async () => {
@@ -193,7 +193,7 @@ test('IDOR: draft post invisible to others; XSS payloads stay inert data', async
   assert.ok(badSite.status === 400 || !String(badSite.data.user?.website || '').startsWith('javascript:'));
 });
 
-test('email change requires current password; push disabled without VAPID', async () => {
+test('email change requires current password; push self-configures VAPID', async () => {
   const u = await register('emailuser');
   const noPw = await api('/api/me/settings', { method: 'PUT', token: u.token, body: { email: 'new@test.local' } });
   assert.strictEqual(noPw.status, 401);
@@ -202,9 +202,10 @@ test('email change requires current password; push disabled without VAPID', asyn
   assert.strictEqual(withPw.data.pendingEmail, 'new@test.local');
   assert.strictEqual(withPw.data.user.email, 'emailuser@test.local'); // unchanged until verified
   const cfg = await api('/api/push/config');
-  assert.strictEqual(cfg.data.enabled, false);
-  const sub = await api('/api/push/subscribe', { method: 'POST', token: u.token, body: { subscription: { endpoint: 'https://x', keys: {} } } });
-  assert.strictEqual(sub.status, 503);
+  assert.strictEqual(cfg.data.enabled, true); // server generates its own VAPID keys
+  assert.ok(cfg.data.publicKey && cfg.data.publicKey.length > 20);
+  const sub = await api('/api/push/subscribe', { method: 'POST', token: u.token, body: { subscription: { endpoint: 'https://push.example/x', keys: { p256dh: 'x', auth: 'y' } } } });
+  assert.strictEqual(sub.status, 200);
 });
 
 test('DM photo + reaction + group chat', async () => {
@@ -301,7 +302,7 @@ test('video post: feed post with video + cover, invalid/oversized rejected, rang
   const tooBig = await api('/api/posts', { method: 'POST', token: u.token,
     body: { content: 'x', videoUrl: big } });
   assert.strictEqual(tooBig.status, 400);
-  assert.match(tooBig.data.error, /3 MB/);
+  assert.match(tooBig.data.error, /25 MB|pieces/);
 });
 
 test('multi-photo carousel post keeps order and count', async () => {
@@ -350,4 +351,211 @@ test('post idempotency: retry with same clientId does not duplicate', async () =
   assert.strictEqual(retry.data.post.id, first.data.post.id);
   const feed = await api('/api/feed?scope=all&limit=60', { token: u.token });
   assert.strictEqual(feed.data.posts.filter(p => p.content === 'Idempotent hello').length, 1);
+});
+
+test('v6.3 ratio + HEVC guidance + chunked upload assembles a video post', async () => {
+  const u = await register('ratiouser');
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const wide = await api('/api/posts', { method: 'POST', token: u.token, body: {
+    content: 'wide photo', images: [png], imageUrl: png, aspect: '16:9', mediaWidth: 1920, mediaHeight: 1080 } });
+  assert.strictEqual(wide.status, 201);
+  assert.strictEqual(wide.data.post.aspect, '16:9');
+  assert.strictEqual(wide.data.post.mediaWidth, 1920);
+  const badAspect = await api('/api/posts', { method: 'POST', token: u.token, body: {
+    content: 'bad aspect', images: [png], aspect: 'banana' } });
+  assert.strictEqual(badAspect.data.post.aspect, 'original');
+  // HEVC payload is rejected with clear H.264 guidance.
+  const hevcHead = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypmp42'),
+    Buffer.from('hvc1'), Buffer.alloc(512, 1)]);
+  const hevc = await api('/api/posts', { method: 'POST', token: u.token, body: {
+    content: 'hevc', videoUrl: 'data:video/mp4;base64,' + hevcHead.toString('base64') } });
+  assert.strictEqual(hevc.status, 400);
+  assert.match(hevc.data.error, /HEVC|H\.264/);
+  // Chunked upload: 2 pieces assemble into a playable post.
+  const mp4 = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypmp42'),
+    Buffer.from([0,0,0,0]), Buffer.from('mp42isomavc1'), Buffer.alloc(3000, 5)]);
+  const init = await api('/api/uploads/init', { method: 'POST', token: u.token,
+    body: { name: 'clip.mp4', mime: 'video/mp4', size: mp4.length } });
+  assert.strictEqual(init.status, 201, JSON.stringify(init.data));
+  const half = Math.floor(mp4.length / 2);
+  // Server expects fixed chunk size; send as one chunk when small.
+  assert.strictEqual(init.data.totalChunks, 1);
+  const chunk = await api(`/api/uploads/${init.data.uploadId}/chunk`, { method: 'POST', token: u.token,
+    body: { index: 0, data: mp4.toString('base64') } });
+  assert.strictEqual(chunk.status, 200);
+  const post = await api('/api/posts', { method: 'POST', token: u.token, body: {
+    content: 'chunked video', videoUploadId: init.data.uploadId, images: [png], imageUrl: png,
+    aspect: '16:9', mediaWidth: 1280, mediaHeight: 720, duration: 12.5 } });
+  assert.strictEqual(post.status, 201, JSON.stringify(post.data));
+  assert.strictEqual(post.data.post.duration, 12.5);
+  const ranged = await fetch(BASE + post.data.post.videoUrl, { headers: { Range: 'bytes=0-49' } });
+  assert.strictEqual(ranged.status, 206);
+  const tooBig = await api('/api/uploads/init', { method: 'POST', token: u.token,
+    body: { name: 'big.mp4', mime: 'video/mp4', size: 26 * 1024 * 1024 } });
+  assert.strictEqual(tooBig.status, 400);
+  assert.match(tooBig.data.error, /25 MB/);
+});
+
+test('v6.3 story poll/question, chat edit/delete, pin/theme settings', async () => {
+  const a = await register('storypoll');
+  const b = await register('storyvoter');
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const story = await api('/api/stories', { method: 'POST', token: a.token, body: {
+    imageUrl: png, caption: 'poll time', poll: { question: 'Tea or coffee?', options: ['Tea', 'Coffee'] },
+    question: { prompt: 'Ask me anything' }, tone: 'chime' } });
+  assert.strictEqual(story.status, 201, JSON.stringify(story.data));
+  const sid = story.data.story.id;
+  const vote = await api(`/api/stories/${sid}/vote`, { method: 'POST', token: b.token, body: { option: 1 } });
+  assert.strictEqual(vote.status, 200);
+  assert.deepStrictEqual(vote.data.counts, [0, 1]);
+  const answer = await api(`/api/stories/${sid}/answer`, { method: 'POST', token: b.token, body: { answer: 'How are you?' } });
+  assert.strictEqual(answer.status, 201);
+  const thread = await api(`/api/messages/${b.user.id}`, { token: a.token });
+  assert.ok(thread.data.messages.some(m => m.text.includes('How are you?')));
+  // scheduled story hidden until publish time
+  const future = new Date(Date.now() + 3600e3).toISOString();
+  await api('/api/stories', { method: 'POST', token: a.token, body: { imageUrl: png, caption: 'later', publishAt: future } });
+  const stories = await api('/api/stories', { token: b.token });
+  const group = stories.data.stories.find(g => g.author.username === 'storypoll');
+  assert.ok(group && !group.items.some(i => i.caption === 'later'));
+  const scheduled = await api('/api/me/scheduled-stories', { token: a.token });
+  assert.strictEqual(scheduled.data.stories.length, 1);
+  // chat edit/delete own only
+  const msg = await api(`/api/messages/${b.user.id}`, { method: 'POST', token: a.token, body: { text: 'helo' } });
+  const mid = msg.data.message.id;
+  const edited = await api(`/api/message-items/${mid}`, { method: 'PUT', token: a.token, body: { text: 'hello' } });
+  assert.strictEqual(edited.data.message.text, 'hello');
+  assert.ok(edited.data.message.editedAt);
+  const foreign = await api(`/api/message-items/${mid}`, { method: 'DELETE', token: b.token });
+  assert.strictEqual(foreign.status, 404);
+  const deleted = await api(`/api/message-items/${mid}`, { method: 'DELETE', token: a.token });
+  assert.strictEqual(deleted.data.message.deleted, true);
+  assert.strictEqual(deleted.data.message.text, '');
+  // pin + theme + disappearing settings
+  const settings = await api('/api/me/settings', { method: 'PUT', token: a.token,
+    body: { pinnedChatIds: [b.user.id], chatThemes: { [b.user.id]: 'teal' }, pushEnabled: true } });
+  assert.deepStrictEqual(settings.data.settings.pinnedChatIds, [b.user.id]);
+  assert.strictEqual(settings.data.settings.chatThemes[b.user.id], 'teal');
+  const disappearing = await api(`/api/messages/${b.user.id}`, { method: 'POST', token: a.token,
+    body: { text: 'secret soon gone', disappearSeconds: 3600 } });
+  assert.ok(disappearing.data.message.expiresAt);
+});
+
+test('v6.3 account: sessions list/revoke, export, TOTP 2FA login', async () => {
+  const u = await register('secureuser');
+  const sessions = await api('/api/me/sessions', { token: u.token });
+  assert.ok(sessions.data.sessions.length >= 1);
+  assert.ok(sessions.data.sessions.some(s => s.current));
+  const exported = await api('/api/me/export', { token: u.token });
+  assert.strictEqual(exported.data.profile.username, 'secureuser');
+  assert.ok(!JSON.stringify(exported.data).includes('password123'));
+  assert.ok(!('password' in exported.data.profile));
+  // TOTP setup with a wrong code fails; correct code enables.
+  const setup = await api('/api/me/2fa/setup', { method: 'POST', token: u.token, body: { password: 'password123' } });
+  assert.strictEqual(setup.status, 200, JSON.stringify(setup.data));
+  assert.ok(setup.data.secret.length >= 16);
+  const badEnable = await api('/api/me/2fa/enable', { method: 'POST', token: u.token, body: { code: '000000' } });
+  assert.ok([400, 401].includes(badEnable.status));
+  // Compute the real TOTP in-test (same RFC 6238 algorithm).
+  const crypto = require('node:crypto');
+  const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const decode = str => { let bits = 0, val = 0; const out = [];
+    for (const ch of str) { val = (val << 5) | B32.indexOf(ch); bits += 5;
+      if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; } }
+    return Buffer.from(out); };
+  const counter = Math.floor(Date.now() / 30000);
+  const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(counter));
+  const hash = crypto.createHmac('sha1', decode(setup.data.secret)).update(msg).digest();
+  const off = hash[hash.length - 1] & 15;
+  const code = ((hash.readUInt32BE(off) & 0x7fffffff) % 1000000).toString().padStart(6, '0');
+  const enable = await api('/api/me/2fa/enable', { method: 'POST', token: u.token, body: { code } });
+  assert.strictEqual(enable.status, 200, JSON.stringify(enable.data));
+  assert.strictEqual(enable.data.recoveryCodes.length, 8);
+  // Login now requires the second factor.
+  const login = await api('/api/auth/login', { method: 'POST', body: { identifier: 'secureuser', password: 'password123' } });
+  assert.strictEqual(login.data.requires2fa, true);
+  assert.ok(!login.data.token);
+  const verified = await api('/api/auth/2fa/verify', { method: 'POST',
+    body: { tempToken: login.data.tempToken, code } });
+  assert.strictEqual(verified.status, 200, JSON.stringify(verified.data));
+  assert.ok(verified.data.token);
+  // Revoking another session blocks its token.
+  const list2 = await api('/api/me/sessions', { token: verified.data.token });
+  const other = list2.data.sessions.find(s => !s.current);
+  if (other) {
+    await api(`/api/me/sessions/${other.id}`, { method: 'DELETE', token: verified.data.token });
+    const blocked = await api('/api/me', { token: u.token });
+    assert.strictEqual(blocked.status, 401);
+  }
+});
+
+test('v6.3 collab, poll post, views, creator, shop, events, communities, AMA, live', async () => {
+  const a = await register('creatorone');
+  const b = await register('creatortwo');
+  const post = await api('/api/posts', { method: 'POST', token: a.token, body: {
+    content: 'collab poll #Coding', collabUsername: 'creatortwo',
+    poll: { question: 'Ship it?', options: ['Yes', 'Wait'] }, musicTone: 'wave' } });
+  assert.strictEqual(post.status, 201, JSON.stringify(post.data));
+  assert.strictEqual(post.data.post.collabStatus, 'pending');
+  const accept = await api(`/api/posts/${post.data.post.id}/collab`, { method: 'POST', token: b.token, body: { accept: true } });
+  assert.strictEqual(accept.data.post.coAuthor.username, 'creatortwo');
+  const profileB = await api('/api/users/creatortwo', { token: b.token });
+  assert.ok(profileB.data.posts.some(p => p.id === post.data.post.id));
+  const vote = await api(`/api/posts/${post.data.post.id}/vote`, { method: 'POST', token: b.token, body: { option: 0 } });
+  assert.strictEqual(vote.data.post.poll.totalVotes, 1);
+  const view1 = await api(`/api/posts/${post.data.post.id}/view`, { method: 'POST', token: b.token });
+  assert.strictEqual(view1.data.counted, true);
+  const view2 = await api(`/api/posts/${post.data.post.id}/view`, { method: 'POST', token: b.token });
+  assert.strictEqual(view2.data.counted, false); // once per person per day
+  const creator = await api('/api/me/creator', { token: a.token });
+  assert.strictEqual(creator.data.totalViews, 1);
+  assert.strictEqual(creator.data.days.length, 14);
+  // shop + order DM
+  const prod = await api('/api/shop', { method: 'POST', token: a.token,
+    body: { title: 'Logo design', price: 5000, currency: 'PKR', description: 'Clean logo' } });
+  assert.strictEqual(prod.status, 201);
+  const order = await api(`/api/shop/${prod.data.product.id}/order`, { method: 'POST', token: b.token, body: { note: 'Blue please' } });
+  assert.strictEqual(order.status, 201);
+  const thread = await api(`/api/messages/${b.user.id}`, { token: a.token });
+  assert.ok(thread.data.messages.some(m => m.text.includes('Order request')));
+  // events + RSVP
+  const ev = await api('/api/events', { method: 'POST', token: a.token, body: {
+    title: 'Dev meetup', startsAt: new Date(Date.now() + 86400e3).toISOString(), place: 'Quetta' } });
+  assert.strictEqual(ev.status, 201);
+  const rsvp = await api(`/api/events/${ev.data.event.id}/rsvp`, { method: 'POST', token: b.token, body: { answer: 'yes' } });
+  assert.strictEqual(rsvp.data.event.yesCount, 2);
+  // communities
+  const comm = await api('/api/communities', { method: 'POST', token: a.token,
+    body: { name: 'Coding Circle', topic: 'Coding' } });
+  assert.strictEqual(comm.status, 201);
+  await api(`/api/communities/${comm.data.community.id}/join`, { method: 'POST', token: b.token });
+  const cpost = await api('/api/posts', { method: 'POST', token: b.token,
+    body: { content: 'hello community', communityId: comm.data.community.id } });
+  assert.strictEqual(cpost.status, 201);
+  const cposts = await api(`/api/communities/${comm.data.community.id}/posts`, { token: a.token });
+  assert.ok(cposts.data.posts.some(p => p.content === 'hello community'));
+  // AMA
+  const ask = await api('/api/ama/creatorone', { method: 'POST', token: b.token, body: { question: 'Best tip?' } });
+  assert.strictEqual(ask.status, 201);
+  const ama = await api('/api/ama/creatorone', { token: a.token });
+  const qid = ama.data.questions[0].id;
+  const answered = await api(`/api/ama/questions/${qid}/answer`, { method: 'POST', token: a.token, body: { answer: 'Stay consistent.' } });
+  assert.strictEqual(answered.status, 200);
+  assert.ok(answered.data.post.content.includes('Stay consistent'));
+  // live room + comment + end
+  const live = await api('/api/live-rooms', { method: 'POST', token: a.token, body: { title: 'Coding live' } });
+  assert.strictEqual(live.status, 201);
+  const rooms = await api('/api/live-rooms', { token: b.token });
+  assert.ok(rooms.data.rooms.some(r => r.id === live.data.room.id));
+  const comment = await api(`/api/live-rooms/${live.data.room.id}/comment`, { method: 'POST', token: b.token, body: { text: 'hello live' } });
+  assert.ok(comment.data.room.comments.some(c => c.text === 'hello live'));
+  await api(`/api/live-rooms/${live.data.room.id}/end`, { method: 'POST', token: a.token });
+  const roomsAfter = await api('/api/live-rooms', { token: b.token });
+  assert.ok(!roomsAfter.data.rooms.some(r => r.id === live.data.room.id));
+  // smart suggestions + spam guard
+  const sug = await api('/api/suggest/caption', { method: 'POST', token: a.token, body: { hint: 'coding day', mood: 'work' } });
+  assert.ok(sug.data.suggestions.length >= 1);
+  const spam = await api(`/api/messages/${b.user.id}`, { method: 'POST', token: a.token,
+    body: { text: 'free money crypto giveaway' } });
+  assert.strictEqual(spam.status, 429);
 });

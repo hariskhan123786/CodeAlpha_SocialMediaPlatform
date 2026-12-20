@@ -9,6 +9,13 @@ A complete Instagram-style social media platform in a clean dark theme: profiles
 photo upload posts, 24h stories with replies, reels, direct messages, likes,
 comments, follows, bookmarks, explore grid, search, notifications and admin.
 
+## v6.3.0 — video playback, real ratios, big upgrades
+- Feed/reel video playback fixed: real aspect ratio containers (Original / 1:1 / 4:5 / 16:9), muted autoplay, loading + error/retry states, fullscreen, HEVC/H.265 detection with clear H.264 guidance, HTTP Range streaming.
+- Gallery videos up to 25 MB via chunked upload with real progress (media still stored in the database; no external storage keys configured).
+- Photo filters + brightness/contrast, music tones / own audio, collaboration posts, poll posts, story poll/question/tones/scheduling/close friends.
+- Push notifications (server-generated VAPID keys), TOTP two-factor + recovery codes, device sessions, data export.
+- Creator dashboard (real view counts), shop order requests (DM, no payment processing), events + RSVP, communities, AMA, small-audience WebRTC live rooms, chat edit/delete/pin/themes/disappearing, design system polish, offline feed cache, Roman Urdu labels, accent themes.
+
 ## Features
 
 - **Authentication** — register & login, passwords hashed with Node.js `crypto.scrypt`, HMAC-signed session tokens

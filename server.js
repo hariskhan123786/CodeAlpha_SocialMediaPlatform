@@ -156,11 +156,11 @@ function seed() {
     {id:'m_2',fromId:'u_haris',toId:'u_ayesha',text:'Thank you, Ayesha! Stories and reels are in now too.',read:true,createdAt:hoursAgo(1.2)},
     {id:'m_3',fromId:'u_ali',toId:'u_haris',text:'Tested the post photo upload — it works smoothly.',read:false,createdAt:hoursAgo(0.6)}
   ];
-  return { users, posts, comments, likes, follows, stories, notifications, bookmarks: [], messages, calls: [], passwordResets: [], followRequests: [], reports: [], commentLikes: [], groups: [], pushSubscriptions: [], auditLog: [], emailChanges: [] };
+  return { users, posts, comments, likes, follows, stories, notifications, bookmarks: [], messages, calls: [], passwordResets: [], followRequests: [], reports: [], commentLikes: [], groups: [], pushSubscriptions: [], auditLog: [], emailChanges: [], uploads: [], uploadchunks: [], sessions: [], appmeta: [], lives: [], products: [], orders: [], postviews: [], events: [], communities: [], ama: [] };
 }
 
 // ---------------- data layer (Postgres via DATABASE_URL, else JSON) ----------------
-const COLLECTIONS = ['users', 'posts', 'comments', 'likes', 'follows', 'stories', 'notifications', 'bookmarks', 'messages', 'calls', 'passwordResets', 'followRequests', 'reports', 'commentLikes', 'groups', 'pushSubscriptions', 'auditLog', 'emailChanges'];
+const COLLECTIONS = ['users', 'posts', 'comments', 'likes', 'follows', 'stories', 'notifications', 'bookmarks', 'messages', 'calls', 'passwordResets', 'followRequests', 'reports', 'commentLikes', 'groups', 'pushSubscriptions', 'auditLog', 'emailChanges', 'uploads', 'uploadchunks', 'sessions', 'appmeta', 'lives', 'products', 'orders', 'postviews', 'events', 'communities', 'ama'];
 // Stable row id for every record (join rows have no id field of their own).
 function rowId(name, row) {
   if (row.id) return String(row.id);
@@ -410,8 +410,8 @@ app.use('/api', async (req, res, next) => {
 });
 
 // ---------------- auth ----------------
-function signToken(user) {
-  const payload = Buffer.from(JSON.stringify({ sub: user.id, username: user.username, tv: user.tokenVersion || 0, exp: Date.now() + 7 * 24 * 3600e3 })).toString('base64url');
+function signToken(user, sessionId) {
+  const payload = Buffer.from(JSON.stringify({ sub: user.id, username: user.username, tv: user.tokenVersion || 0, sid: sessionId || undefined, exp: Date.now() + 7 * 24 * 3600e3 })).toString('base64url');
   const sig = crypto.createHmac('sha256', SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
@@ -429,7 +429,14 @@ function auth(req, res, next) {
   if (data.exp < Date.now()) return res.status(401).json({ error: 'Token expired, login again' });
   req.user = db.users.find(u => u.id === data.sub);
   if (!req.user) return res.status(401).json({ error: 'User not found' });
+  if (data.purpose) return res.status(401).json({ error: 'Invalid token' });
   if ((data.tv || 0) !== (req.user.tokenVersion || 0)) return res.status(401).json({ error: 'Session expired, login again' });
+  req.sessionId = data.sid || null;
+  if (data.sid) {
+    const sess = (db.sessions || []).find(x => x.id === data.sid && x.userId === req.user.id);
+    if (!sess || sess.revokedAt) return res.status(401).json({ error: 'This device has been signed out. Please log in again.' });
+    sess.lastSeenAt = now(); // in-memory; persisted on next write
+  }
   if (req.user.suspended) return res.status(403).json({ error: 'This account has been suspended by the CIRCLE admin.' });
   next();
 }
@@ -483,6 +490,21 @@ function cleanImage(v) {
   if (im && x.length <= 2200000 && dataUriMagicOk(x, im[1] === 'jpg' ? 'jpeg' : im[1])) return x;
   return null;
 }
+function videoCodecIssue(v) {
+  // Phone cameras often record HEVC (hvc1/hev1) inside MP4/MOV. Most Android
+  // WebViews/browsers cannot decode it, so the post saved but never played.
+  // Detect it from the MP4 sample-entry tags and reject with clear guidance
+  // instead of storing an unplayable video. H.264 (avc1) is the safe codec.
+  const x = String(v || '');
+  const m = x.match(/^data:video\/(mp4|quicktime|x-m4v|3gpp);base64,([A-Za-z0-9+/=]+)$/);
+  if (!m) return '';
+  let head = '';
+  try { head = Buffer.from(m[2].slice(0, 200000), 'base64').toString('latin1'); } catch { return ''; }
+  const hasHevc = head.includes('hvc1') || head.includes('hev1');
+  const hasAvc = head.includes('avc1');
+  if (hasHevc && !hasAvc) return 'hevc';
+  return '';
+}
 function cleanVideo(v) {
   const x = String(v || '').trim();
   if (!x) return '';
@@ -493,6 +515,16 @@ function cleanVideo(v) {
   // (a 3MB video file is ~4.0M base64 chars; larger uploads died silently live).
   if (vm && x.length <= 4700000 && dataUriMagicOk(x, vm[1] === 'webm' ? 'webm' : 'mp4')) return x;
   return null;
+}
+const POST_ASPECTS = ['original', '1:1', '4:5', '16:9'];
+function cleanAspect(v) { return POST_ASPECTS.includes(v) ? v : 'original'; }
+function cleanDimension(v) {
+  const n = Math.round(Number(v) || 0);
+  return n > 0 && n <= 20000 ? n : 0;
+}
+function cleanDuration(v) {
+  const n = Number(v) || 0;
+  return n > 0 && n <= 3600 ? Math.round(n * 10) / 10 : 0;
 }
 function cleanAudio(v) {
   const x = String(v || '').trim();
@@ -543,6 +575,11 @@ function publicUser(u, viewer) {
     interests: Array.isArray(u.interests) ? u.interests : [],
     onboarded: viewer && viewer.id === u.id ? u.onboarded !== false : undefined,
     emailVerified: viewer && viewer.id === u.id ? u.emailVerified !== false : undefined,
+    twoFactorEnabled: viewer && viewer.id === u.id ? !!u.totpEnabled : undefined,
+    birthday: (viewer && (viewer.id === u.id || u.showBirthday !== false)) ? (u.birthday || '') : '',
+    supportUrl: u.supportUrl || '',
+    mutualCount: viewer && viewer.id !== u.id ? db.follows.filter(f => f.followingId === u.id &&
+      db.follows.some(g => g.followerId === viewer.id && g.followingId === f.followerId)).length : 0,
     suspended: viewer && (viewer.id === u.id || viewer.role === 'admin') ? !!u.suspended : undefined,
     isMe: viewer ? viewer.id === u.id : false,
     online: isOnline(u),
@@ -555,10 +592,23 @@ function publicPost(p, viewer) {
     id: p.id, content: p.content,
     imageUrl: mediaRef(p.imageUrl, `/api/media/post/${p.id}/0`),
     images: ((Array.isArray(p.images) && p.images.length) ? p.images : (p.imageUrl ? [p.imageUrl] : [])).map((v, i) => mediaRef(v, `/api/media/post/${p.id}/${i}`)),
-    type: p.type || 'post', videoUrl: mediaRef(p.videoUrl, `/api/media/post/${p.id}/video`), location: p.location || '', status: isPublished(p) ? 'published' : (p.status || 'published'), scheduledAt: p.scheduledAt || null, createdAt: p.createdAt,
+    type: p.type || 'post', videoUrl: mediaRef(p.videoUrl, `/api/media/post/${p.id}/video`), aspect: cleanAspect(p.aspect), mediaWidth: cleanDimension(p.mediaWidth), mediaHeight: cleanDimension(p.mediaHeight), duration: cleanDuration(p.duration), location: p.location || '', status: isPublished(p) ? 'published' : (p.status || 'published'), scheduledAt: p.scheduledAt || null, createdAt: p.createdAt,
     author: publicUser(db.users.find(u => u.id === p.authorId), viewer),
     likesCount: db.likes.filter(l => l.postId === p.id).length,
     commentsCount: db.comments.filter(c => c.postId === p.id).length,
+    musicTone: p.musicTone || '', musicUrl: mediaRef(p.musicUrl, `/api/media/post/${p.id}/music`),
+    coAuthor: p.collab && p.collab.status === 'accepted' ? publicUser(db.users.find(u => u.id === p.collab.userId), viewer) : null,
+    collabStatus: p.collab ? p.collab.status : '',
+    collabInviteForMe: !!(viewer && p.collab && p.collab.userId === viewer.id && p.collab.status === 'pending'),
+    reelEdit: p.reelEdit || null,
+    poll: p.poll ? { question: p.poll.question, options: p.poll.options,
+      counts: p.poll.options.map((_, i) => Object.values(p.poll.votes || {}).filter(v => v === i).length),
+      myVote: viewer && p.poll.votes ? (p.poll.votes[viewer.id] ?? null) : null,
+      totalVotes: Object.keys(p.poll.votes || {}).length } : null,
+    communityId: p.communityId || '',
+    hideLikes: !!(p.hideLikes || (db.users.find(u => u.id === p.authorId)?.settings?.hideLikes)),
+    viewsCount: (db.postviews || []).filter(v => v.postId === p.id).length,
+    uniqueViewers: new Set((db.postviews || []).filter(v => v.postId === p.id).map(v => v.userId)).size,
     likedByMe: viewer ? db.likes.some(l => l.postId === p.id && l.userId === viewer.id) : false,
     bookmarkedByMe: viewer ? db.bookmarks.some(b => b.postId === p.id && b.userId === viewer.id) : false,
     isMine: viewer ? viewer.id === p.authorId : false
@@ -614,7 +664,7 @@ function replySnapshot(replyToId, predicate) {
 function publicMessage(m, viewer) {
   const sender = db.users.find(u => u.id === m.fromId);
   return { id: m.id, fromId: m.fromId, toId: m.toId || '', groupId: m.groupId || '', text: m.text || '',
-    type: m.type || 'text', duration: m.duration || 0, read: !!m.read,
+    type: m.type || 'text', duration: m.duration || 0, read: !!m.read, editedAt: m.editedAt || null, deleted: !!m.deleted, expiresAt: m.expiresAt || null,
     readBy: Array.isArray(m.readBy) ? m.readBy : [],
     reactions: Array.isArray(m.reactions) ? m.reactions : [],
     replyTo: m.replyTo || null,
@@ -636,9 +686,9 @@ function canViewStory(viewer, story) {
 }
 const DEFAULT_SETTINGS = () => ({
   privateAccount: false, showOnline: true, allowMessages: 'everyone',
-  theme: 'dark', language: 'en',
+  theme: 'dark', language: 'en', accent: 'coral',
   notifications: { like: true, comment: true, follow: true, message: true, mention: true, followRequest: true },
-  blockedUserIds: [], closeFriendIds: []
+  blockedUserIds: [], closeFriendIds: [], pinnedChatIds: [], chatThemes: {}, pushEnabled: true, hideLikes: false
 });
 function ensureSettings(u) {
   if (!u.settings || typeof u.settings !== 'object') u.settings = DEFAULT_SETTINGS();
@@ -647,6 +697,9 @@ function ensureSettings(u) {
   if (!u.settings.notifications) u.settings.notifications = d.notifications;
   if (!Array.isArray(u.settings.blockedUserIds)) u.settings.blockedUserIds = [];
   if (!Array.isArray(u.settings.closeFriendIds)) u.settings.closeFriendIds = [];
+  if (!Array.isArray(u.settings.pinnedChatIds)) u.settings.pinnedChatIds = [];
+  if (!u.settings.chatThemes || typeof u.settings.chatThemes !== 'object') u.settings.chatThemes = {};
+  if (u.settings.pushEnabled === undefined) u.settings.pushEnabled = true;
   for (const k of ['mention','followRequest']) if (u.settings.notifications[k] === undefined) u.settings.notifications[k] = true;
   return u.settings;
 }
@@ -687,6 +740,101 @@ function canInteractWithPost(viewer, post) {
   if (!isPublished(post)) return false;
   return canViewContent(viewer, db.users.find(u => u.id === post.authorId));
 }
+// Basic spam guard: link floods, repeated identical text, obvious scam phrases.
+const SPAM_PHRASES = ['free money', 'crypto giveaway', 'double your money', 'whatsapp me for loan', 'earn $1000 a day'];
+function spamCheck(user, text) {
+  const t = String(text || '').toLowerCase();
+  if (!t) return null;
+  const links = (t.match(/https?:\/\//g) || []).length;
+  if (links >= 4) return 'Too many links in one message. Please slow down.';
+  if (SPAM_PHRASES.some(p => t.includes(p))) return 'This looks like spam and was not sent.';
+  const recentSame = (db.messages || []).filter(m => m.fromId === user.id && m.text &&
+    m.text.toLowerCase() === t && Date.now() - new Date(m.createdAt).getTime() < 60000).length;
+  if (recentSame >= 3) return 'You sent the same message several times. Please wait a moment.';
+  return null;
+}
+
+// ---------------- sessions + TOTP two-factor ----------------
+function deviceLabel(req) {
+  const ua = String(req.headers['user-agent'] || '');
+  if (/Android/i.test(ua)) return 'Android phone';
+  if (/iPhone|iPad/i.test(ua)) return 'iPhone / iPad';
+  if (/Windows/i.test(ua)) return 'Windows computer';
+  if (/Macintosh/i.test(ua)) return 'Mac computer';
+  if (/Linux/i.test(ua)) return 'Linux computer';
+  return 'Browser';
+}
+async function createSession(req, user) {
+  if (!Array.isArray(db.sessions)) db.sessions = [];
+  const sess = { id: uid('sess'), userId: user.id, device: deviceLabel(req),
+    userAgent: String(req.headers['user-agent'] || '').slice(0, 220),
+    ipHash: crypto.createHash('sha256').update(String(req.ip || '')).digest('hex').slice(0, 16),
+    createdAt: now(), lastSeenAt: now(), revokedAt: null };
+  const hadSessions = db.sessions.some(x => x.userId === user.id && !x.revokedAt);
+  const knownDevice = db.sessions.some(x => x.userId === user.id && x.device === sess.device && x.ipHash === sess.ipHash);
+  db.sessions.push(sess);
+  if (hadSessions && !knownDevice) {
+    db.notifications.unshift({ id: uid('n'), userId: user.id, actorId: user.id, type: 'security', postId: '', text: 'New sign-in on ' + sess.device + '. If this was not you, sign out other devices in Settings.', read: false, createdAt: now() });
+    sendEmail(user.email, 'New CIRCLE sign-in',
+      `<p>Your CIRCLE account was just signed in on a new device (${sess.device}).</p><p>If this was not you, open CIRCLE Settings → Devices and sign out other devices, then change your password.</p>`).catch(() => {});
+  }
+  // Keep the list tidy: drop revoked/old sessions beyond the newest 20.
+  const mine = db.sessions.filter(x => x.userId === user.id)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const drop = new Set(mine.slice(20).map(x => x.id));
+  if (drop.size) db.sessions = db.sessions.filter(x => !drop.has(x.id));
+  await persist();
+  return sess;
+}
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function base32Encode(buf) {
+  let bits = 0, val = 0, out = '';
+  for (const b of buf) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits > 0) out += B32[(val << (5 - bits)) & 31];
+  return out;
+}
+function base32Decode(str) {
+  let bits = 0, val = 0; const out = [];
+  for (const ch of String(str).toUpperCase().replace(/[^A-Z2-7]/g, '')) {
+    val = (val << 5) | B32.indexOf(ch); bits += 5;
+    if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+function totpCode(secret, atMs) {
+  const counter = Math.floor((atMs || Date.now()) / 30000);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter));
+  const hash = crypto.createHmac('sha1', base32Decode(secret)).update(msg).digest();
+  const off = hash[hash.length - 1] & 15;
+  const code = ((hash.readUInt32BE(off) & 0x7fffffff) % 1000000).toString().padStart(6, '0');
+  return code;
+}
+function verifyTotp(user, code) {
+  const c = String(code || '').trim();
+  if (!user.totpSecret || !/^\d{6}$/.test(c)) return false;
+  for (const drift of [-30000, 0, 30000]) {
+    if (crypto.timingSafeEqual(Buffer.from(totpCode(user.totpSecret, Date.now() + drift)), Buffer.from(c))) return true;
+  }
+  return false;
+}
+function signTempToken(user) {
+  const payload = Buffer.from(JSON.stringify({ sub: user.id, purpose: '2fa', exp: Date.now() + 5 * 60e3 })).toString('base64url');
+  const sig = crypto.createHmac('sha256', SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+function readTempToken(token) {
+  const [payload, sig] = String(token || '').split('.');
+  if (!payload || !sig) return null;
+  const expected = crypto.createHmac('sha256', SECRET).update(payload).digest('base64url');
+  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString());
+    if (data.purpose !== '2fa' || data.exp < Date.now()) return null;
+    return db.users.find(u => u.id === data.sub) || null;
+  } catch { return null; }
+}
+
 // ---------------- auth routes ----------------
 app.post('/api/auth/register', rateLimit({ windowMs: 3600e3, max: 20, key: ipKey('register') }), wrap(async (req, res) => {
   const { name, username, email, password } = req.body || {};
@@ -710,7 +858,8 @@ app.post('/api/auth/register', rateLimit({ windowMs: 3600e3, max: 20, key: ipKey
   await persist();
   sendEmail(user.email, 'Verify your CIRCLE email',
     `<p>Welcome to CIRCLE, ${user.name}.</p><p><a href="${appBase(req)}/?verifyEmail=${vToken}">Verify your email address</a></p><p>This link expires in 24 hours.</p>`).catch(() => {});
-  res.status(201).json({ token: signToken(user), user: publicUser(user, user), emailConfigured: emailConfigured() });
+  const sess = await createSession(req, user);
+  res.status(201).json({ token: signToken(user, sess.id), user: publicUser(user, user), emailConfigured: emailConfigured() });
 }));
 
 app.post('/api/auth/login', rateLimit({ windowMs: 15*60e3, max: 15, key: (req) => 'login:' + (req.ip || '') + ':' + String((req.body||{}).identifier||'').toLowerCase().slice(0,80) }), wrap(async (req, res) => {
@@ -722,7 +871,12 @@ app.post('/api/auth/login', rateLimit({ windowMs: 15*60e3, max: 15, key: (req) =
     return res.status(401).json({ error: 'Invalid email/username or password' });
   }
   if (user.suspended) return res.status(403).json({ error: 'This account has been suspended by the CIRCLE admin.' });
-  res.json({ token: signToken(user), user: publicUser(user, user) });
+  if (user.totpEnabled && user.totpSecret) {
+    return res.json({ requires2fa: true, tempToken: signTempToken(user),
+      message: 'Enter the 6-digit code from your authenticator app.' });
+  }
+  const sess = await createSession(req, user);
+  res.json({ token: signToken(user, sess.id), user: publicUser(user, user) });
 }));
 
 // ---------------- forgot / reset password ----------------
@@ -813,7 +967,7 @@ app.put('/api/me/settings', auth, wrap(async (req, res) => {
       const pending = (db.followRequests || []).filter(r => r.toId === req.user.id);
       for (const r of pending) {
         if (!db.follows.some(f => f.followerId === r.fromId && f.followingId === req.user.id)) {
-          db.follows.push({ followerId: r.fromId, followingId: req.user.id });
+          db.follows.push({ followerId: r.fromId, followingId: req.user.id, createdAt: now() });
           notify(r.fromId, req.user.id, 'follow', '', 'accepted your follow request');
         }
       }
@@ -829,6 +983,37 @@ app.put('/api/me/settings', auth, wrap(async (req, res) => {
   if (b.language !== undefined) st.language = String(b.language).slice(0, 10);
   if (b.notifications && typeof b.notifications === 'object') {
     for (const k of ['like','comment','follow','message','mention','followRequest']) if (b.notifications[k] !== undefined) st.notifications[k] = !!b.notifications[k];
+  }
+  if (b.closeFriendIds !== undefined) {
+    st.closeFriendIds = [...new Set((Array.isArray(b.closeFriendIds) ? b.closeFriendIds : [])
+      .filter(id => db.users.some(u => u.id === id && u.id !== req.user.id)))].slice(0, 200);
+  }
+  if (b.pinnedChatIds !== undefined) {
+    st.pinnedChatIds = [...new Set((Array.isArray(b.pinnedChatIds) ? b.pinnedChatIds : []).map(String))].slice(0, 100);
+  }
+  if (b.chatThemes && typeof b.chatThemes === 'object') {
+    const allowed = ['coral','teal','blue','purple','pink','green','dark'];
+    for (const [k, v] of Object.entries(b.chatThemes).slice(0, 100)) {
+      if (allowed.includes(v)) st.chatThemes[String(k).slice(0, 80)] = v;
+      else if (!v) delete st.chatThemes[String(k).slice(0, 80)];
+    }
+  }
+  if (b.pushEnabled !== undefined) st.pushEnabled = !!b.pushEnabled;
+  if (b.hideLikes !== undefined) st.hideLikes = !!b.hideLikes;
+  if (b.birthday !== undefined) {
+    const bd = String(b.birthday || '');
+    if (bd && !/^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(bd)) return res.status(400).json({ error: 'Birthday must be MM-DD' });
+    req.user.birthday = bd;
+  }
+  if (b.showBirthday !== undefined) req.user.showBirthday = !!b.showBirthday;
+  if (b.supportUrl !== undefined) {
+    const w = b.supportUrl ? cleanWebsite(b.supportUrl) : '';
+    if (w === null) return res.status(400).json({ error: 'Enter a valid support link (https://…)' });
+    req.user.supportUrl = w;
+  }
+  if (b.accent !== undefined) {
+    if (!['coral','ocean','sunset','forest','royal'].includes(b.accent)) return res.status(400).json({ error: 'Invalid colour theme' });
+    st.accent = b.accent;
   }
   if (b.username !== undefined) {
     const uname = String(b.username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
@@ -935,7 +1120,7 @@ app.get('/api/live', auth, (req, res) => {
   const etag = '"' + crypto.createHash('sha256').update(JSON.stringify({ ...payload, serverTime: 0 })).digest('hex').slice(0, 24) + '"';
   res.setHeader('ETag', etag);
   res.setHeader('Cache-Control', 'private, no-cache');
-  if (req.headers['if-none-match'] === etag) return res.status(304).end();
+  if (!req.headers.range && req.headers['if-none-match'] === etag) return res.status(304).end();
   res.json(payload);
 });
 app.post('/api/messages/:userId/typing', auth, (req, res) => {
@@ -1000,7 +1185,7 @@ app.get('/api/users/:username', optionalAuth, (req, res) => {
   const user = db.users.find(u => u.username === req.params.username.toLowerCase());
   if (!user) return res.status(404).json({ error: 'User not found' });
   const canSee = canViewContent(req.user, user);
-  const allPosts = canSee ? sortedPosts(db.posts.filter(p => p.authorId === user.id && (isPublished(p) || (req.user && req.user.id === user.id)))) : [];
+  const allPosts = canSee ? sortedPosts(db.posts.filter(p => (p.authorId === user.id || (p.collab && p.collab.userId === user.id && p.collab.status === 'accepted')) && (isPublished(p) || (req.user && req.user.id === user.id)))) : [];
   const page = paginate(allPosts, req, 24);
   const followers = canSee ? db.follows.filter(f => f.followingId === user.id)
     .map(f => publicUser(db.users.find(u => u.id === f.followerId), req.user)).filter(Boolean) : [];
@@ -1054,7 +1239,13 @@ app.post('/api/posts', auth, rateLimit({ windowMs: 10*60e3, max: 60, key: userKe
   const content = String(req.body?.content || '').trim();
   const images = cleanImages(req.body?.images, req.body?.imageUrl);
   const type = req.body?.type === 'reel' ? 'reel' : 'post';
-  const videoUrl = cleanVideo(req.body?.videoUrl);
+  let videoUrl = cleanVideo(req.body?.videoUrl);
+  let assembledUpload = null;
+  if (req.body?.videoUploadId) {
+    assembledUpload = assembleUpload(req.user, String(req.body.videoUploadId));
+    if (!assembledUpload) return res.status(400).json({ error: 'That video upload did not finish. Please choose the video again.' });
+    videoUrl = assembledUpload.dataUrl;
+  }
   const status = ['draft','scheduled'].includes(req.body?.status) ? req.body.status : 'published';
   let scheduledAt = null;
   if (status === 'scheduled') {
@@ -1063,9 +1254,10 @@ app.post('/api/posts', auth, rateLimit({ windowMs: 10*60e3, max: 60, key: userKe
     scheduledAt = new Date(t).toISOString();
   }
   if (images === null) return res.status(400).json({ error: 'A photo is invalid or too large. Try smaller photos, or JPG/PNG/WebP format.' });
-  if (videoUrl === null) return res.status(400).json({ error: 'Video is invalid or too large. Keep gallery videos under 3 MB (MP4, MOV or WebM), or paste a direct video link.' });
-  const payloadChars = images.reduce((n, v) => n + String(v).length, 0) + String(videoUrl || '').length;
-  if (payloadChars > 4350000) return res.status(400).json({ error: 'This post is too large to upload together. Remove a photo or use a shorter video (under 3 MB), then try again.' });
+  if (videoUrl === null) return res.status(400).json({ error: 'Video is invalid or too large for a single upload. Gallery videos up to 25 MB upload in pieces from the app; or paste a direct video link.' });
+  if (videoUrl && videoCodecIssue(videoUrl) === 'hevc') return res.status(400).json({ error: 'This video uses the HEVC/H.265 codec, which most browsers cannot play. In your phone camera settings choose “Most compatible” / H.264, or convert the video to MP4 (H.264), then upload again.' });
+  const payloadChars = images.reduce((n, v) => n + String(v).length, 0) + (assembledUpload ? 0 : String(videoUrl || '').length);
+  if (payloadChars > 4350000) return res.status(400).json({ error: 'This post is too large to upload together. Remove a photo or use a shorter video (under 25 MB), then try again.' });
   if (type === 'reel' && !videoUrl && status === 'published') return res.status(400).json({ error: 'Add a video from your gallery or a video link for your reel' });
   if (!content && !images.length && !videoUrl) return res.status(400).json({ error: 'Write something or add a photo' });
   if (content.length > 1000) return res.status(400).json({ error: 'Post is too long (max 1000 characters)' });
@@ -1077,8 +1269,40 @@ app.post('/api/posts', auth, rateLimit({ windowMs: 10*60e3, max: 60, key: userKe
     const existing = db.posts.find(p => p.authorId === req.user.id && p.clientId === clientId);
     if (existing) return res.status(200).json({ post: publicPost(existing, req.user), duplicate: true });
   }
-  const post = { id: uid(type === 'reel' ? 'r' : 'p'), authorId: req.user.id, content, imageUrl: postImages[0] || '', images: postImages, type, videoUrl, status, scheduledAt, location: String(req.body?.location || '').trim().slice(0, 80), createdAt: now(), ...(clientId ? { clientId } : {}) };
+  const musicTone = ['none','chime','wave','beat','calm'].includes(req.body?.musicTone) ? req.body.musicTone : '';
+  const musicUrl = cleanAudio(req.body?.musicUrl);
+  if (musicUrl === null) return res.status(400).json({ error: 'That audio file is invalid or too large. Use a short MP3/M4A under 2 MB.' });
+  let collab = null;
+  if (req.body?.collabUsername) {
+    const co = db.users.find(u => u.username === String(req.body.collabUsername).toLowerCase().replace(/^@/, ''));
+    if (!co || co.id === req.user.id) return res.status(400).json({ error: 'Co-author not found. Check the username.' });
+    collab = { userId: co.id, status: 'pending' };
+  }
+  const spam = spamCheck(req.user, content);
+  if (spam) return res.status(429).json({ error: spam });
+  let postPoll = null;
+  if (req.body?.poll && String(req.body.poll.question || '').trim()) {
+    const options = (Array.isArray(req.body.poll.options) ? req.body.poll.options : [])
+      .map(o => String(o || '').trim().slice(0, 60)).filter(Boolean).slice(0, 4);
+    if (options.length >= 2) postPoll = { question: String(req.body.poll.question).trim().slice(0, 160), options, votes: {} };
+  }
+  let communityId = '';
+  if (req.body?.communityId) {
+    const comm = (db.communities || []).find(c => c.id === String(req.body.communityId));
+    if (!comm || !comm.memberIds.includes(req.user.id)) return res.status(403).json({ error: 'Join that community before posting in it.' });
+    communityId = comm.id;
+  }
+  const reelEdit = type === 'reel' && req.body?.reelEdit ? {
+    trimStart: Math.max(0, Math.min(3600, Number(req.body.reelEdit.trimStart) || 0)),
+    trimEnd: Math.max(0, Math.min(3600, Number(req.body.reelEdit.trimEnd) || 0)),
+    speed: [0.5, 1, 2].includes(Number(req.body.reelEdit.speed)) ? Number(req.body.reelEdit.speed) : 1,
+    text: String(req.body.reelEdit.text || '').slice(0, 60),
+    sticker: String(req.body.reelEdit.sticker || '').slice(0, 8)
+  } : null;
+  const post = { id: uid(type === 'reel' ? 'r' : 'p'), reelEdit, musicTone, musicUrl: musicUrl || '', collab, poll: postPoll, communityId, hideLikes: !!req.body?.hideLikes, authorId: req.user.id, content, imageUrl: postImages[0] || '', images: postImages, type, videoUrl, aspect: type === 'reel' ? 'original' : cleanAspect(req.body?.aspect), mediaWidth: cleanDimension(req.body?.mediaWidth), mediaHeight: cleanDimension(req.body?.mediaHeight), duration: cleanDuration(req.body?.duration), status, scheduledAt, location: String(req.body?.location || '').trim().slice(0, 80), createdAt: now(), ...(clientId ? { clientId } : {}) };
   db.posts.push(post);
+  if (collab) notify(collab.userId, req.user.id, 'collab', post.id, 'invited you to collaborate on a post');
+  if (assembledUpload) discardUpload(assembledUpload.id);
   if (status === 'published') notifyMentions(content, req.user, post.id);
   await persist();
   res.status(201).json({ post: publicPost(post, req.user) });
@@ -1252,7 +1476,7 @@ function publicComment(c, viewer) {
 
 app.get('/api/stories', optionalAuth, (req, res) => {
   const dayAgo = Date.now() - 24 * 3600e3;
-  const fresh = db.stories.filter(s => new Date(s.createdAt).getTime() > dayAgo && canViewStory(req.user, s));
+  const fresh = db.stories.filter(s => new Date(s.publishAt || s.createdAt).getTime() > dayAgo && new Date(s.publishAt || s.createdAt).getTime() <= Date.now() && canViewStory(req.user, s));
   const groups = {};
   for (const s of fresh) {
     if (!groups[s.authorId]) groups[s.authorId] = [];
@@ -1261,7 +1485,7 @@ app.get('/api/stories', optionalAuth, (req, res) => {
   const stories = Object.entries(groups).map(([authorId, items]) => ({
     author: publicUser(db.users.find(u => u.id === authorId), req.user),
     items: items.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
-      .map(s => ({ id: s.id, imageUrl: mediaRef(s.imageUrl, `/api/media/story/${s.id}/image`), caption: s.caption || '', audience: s.audience || 'everyone', filter: s.filter || 'none', sticker: s.sticker || '', stickerText: s.stickerText || '', createdAt: s.createdAt, viewsCount: (s.views||[]).length, likesCount: (s.likes||[]).length, viewedByMe: req.user ? (s.views||[]).includes(req.user.id) : false, likedByMe: req.user ? (s.likes||[]).includes(req.user.id) : false }))
+      .map(s => ({ id: s.id, imageUrl: mediaRef(s.imageUrl, `/api/media/story/${s.id}/image`), caption: s.caption || '', audience: s.audience || 'everyone', filter: s.filter || 'none', sticker: s.sticker || '', stickerText: s.stickerText || '', poll: s.poll ? { question: s.poll.question, options: s.poll.options, votes: Object.values(s.poll.votes || {}), myVote: req.user && s.poll.votes ? (s.poll.votes[req.user.id] ?? null) : null, totalVotes: Object.keys(s.poll.votes || {}).length } : null, question: s.question || null, tone: s.tone || '', createdAt: s.createdAt, viewsCount: (s.views||[]).length, likesCount: (s.likes||[]).length, viewedByMe: req.user ? (s.views||[]).includes(req.user.id) : false, likedByMe: req.user ? (s.likes||[]).includes(req.user.id) : false }))
   })).filter(g => g.author);
   res.json({ stories });
 });
@@ -1274,7 +1498,22 @@ app.post('/api/stories', auth, rateLimit({ windowMs: 10*60e3, max: 60, key: user
   const sticker = STORY_STICKERS.includes(req.body?.sticker) ? req.body.sticker : '';
   const stickerText = String(req.body?.stickerText || '').trim().slice(0, 40);
   const audience = req.body?.audience === 'close' ? 'close' : 'everyone';
-  const story = { id: uid('s'), authorId: req.user.id, imageUrl, caption, filter, sticker, stickerText, audience, views: [], likes: [], createdAt: now() };
+  let poll = null;
+  if (req.body?.poll && String(req.body.poll.question || '').trim()) {
+    const options = (Array.isArray(req.body.poll.options) ? req.body.poll.options : [])
+      .map(o => String(o || '').trim().slice(0, 40)).filter(Boolean).slice(0, 4);
+    if (options.length >= 2) poll = { question: String(req.body.poll.question).trim().slice(0, 120), options, votes: {} };
+  }
+  const question = req.body?.question && String(req.body.question.prompt || '').trim()
+    ? { prompt: String(req.body.question.prompt).trim().slice(0, 120) } : null;
+  const tone = ['none','chime','wave','beat','calm'].includes(req.body?.tone) ? req.body.tone : '';
+  let publishAt = now();
+  if (req.body?.publishAt) {
+    const t = new Date(req.body.publishAt).getTime();
+    if (!t || t <= Date.now() || t > Date.now() + 7 * 24 * 3600e3) return res.status(400).json({ error: 'Pick a story time within the next 7 days.' });
+    publishAt = new Date(t).toISOString();
+  }
+  const story = { id: uid('s'), authorId: req.user.id, imageUrl, caption, filter, sticker, stickerText, audience, poll, question, tone, publishAt, views: [], likes: [], createdAt: now() };
   db.stories.push(story);
   await persist();
   res.status(201).json({ story: { ...story, imageUrl: mediaRef(story.imageUrl, `/api/media/story/${story.id}/image`) } });
@@ -1332,6 +1571,9 @@ app.get('/api/messages', auth, (req, res) => {
   res.json({ conversations, groups, unread: mine.filter(m => m.toId === req.user.id && !m.read).length + groupUnread });
 });
 app.get('/api/messages/:userId', auth, wrap(async (req, res) => {
+  const before = (db.messages || []).length;
+  db.messages = (db.messages || []).filter(m => !m.expiresAt || new Date(m.expiresAt).getTime() > Date.now());
+  if (db.messages.length !== before) await persist();
   const other = db.users.find(u => u.id === req.params.userId);
   if (!other) return res.status(404).json({ error: 'User not found' });
   let changed = false;
@@ -1361,7 +1603,10 @@ app.post('/api/messages/:userId', auth, rateLimit({ windowMs: 10*60e3, max: 200,
   const duration = Math.min(300, Math.max(0, Number(req.body?.duration) || 0));
   const replyTo = replySnapshot(req.body?.replyToId, m =>
     (m.fromId === req.user.id && m.toId === other.id) || (m.fromId === other.id && m.toId === req.user.id));
-  const message = { id: uid('m'), fromId: req.user.id, toId: other.id, text: text || (imageUrl ? 'Photo' : 'Voice message'),
+  const spam = spamCheck(req.user, text);
+  if (spam) return res.status(429).json({ error: spam });
+  const disappear = [0, 3600, 86400, 604800].includes(Number(req.body?.disappearSeconds)) ? Number(req.body.disappearSeconds) : 0;
+  const message = { id: uid('m'), fromId: req.user.id, toId: other.id, expiresAt: disappear ? new Date(Date.now() + disappear * 1000).toISOString() : null, text: text || (imageUrl ? 'Photo' : 'Voice message'),
     type: audioUrl ? 'voice' : (imageUrl ? 'photo' : 'text'), audioUrl: audioUrl || '', imageUrl: imageUrl || '', duration, reactions: [], replyTo, read: false, createdAt: now() };
   db.messages.push(message);
   notify(other.id, req.user.id, 'message', '', imageUrl ? 'sent you a photo' : 'sent you a message');
@@ -1450,10 +1695,11 @@ function sendDataUri(req, res, value) {
   const buf = Buffer.from(m[2], 'base64');
   const etag = '"' + crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24) + '"';
   res.setHeader('Content-Type', m[1]);
+  res.setHeader('Content-Disposition', 'inline');
   res.setHeader('ETag', etag);
   res.setHeader('Cache-Control', 'private, max-age=86400');
   res.setHeader('Accept-Ranges', 'bytes');
-  if (req.headers['if-none-match'] === etag) return res.status(304).end();
+  if (!req.headers.range && req.headers['if-none-match'] === etag) return res.status(304).end();
   const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
   if (range && (range[1] || range[2])) {
     let start = range[1] ? parseInt(range[1], 10) : 0;
@@ -1483,6 +1729,7 @@ app.get('/api/media/:kind/:id/:field', optionalAuth, (req, res) => {
     if (!post) return res.status(404).json({ error: 'Media not found' });
     if (!allowed) allowed = canInteractWithPost(req.user, post);
     if (field === 'video') value = post.videoUrl;
+    else if (field === 'music') value = post.musicUrl;
     else { const imgs = (Array.isArray(post.images) && post.images.length) ? post.images : (post.imageUrl ? [post.imageUrl] : []);
       value = imgs[parseInt(field, 10) || 0]; }
   } else if (kind === 'user') {
@@ -1495,6 +1742,11 @@ app.get('/api/media/:kind/:id/:field', optionalAuth, (req, res) => {
     if (!story) return res.status(404).json({ error: 'Media not found' });
     if (!allowed) allowed = canViewStory(req.user, story);
     value = story.imageUrl;
+  } else if (kind === 'product') {
+    const prod = (db.products || []).find(x => x.id === id);
+    if (!prod) return res.status(404).json({ error: 'Media not found' });
+    allowed = true;
+    value = prod.imageUrl;
   } else if (kind === 'message') {
     const msg = (db.messages || []).find(x => x.id === id);
     if (!msg) return res.status(404).json({ error: 'Media not found' });
@@ -1528,7 +1780,7 @@ app.post('/api/follow-requests/:id/approve', auth, wrap(async (req, res) => {
   if (!r) return res.status(404).json({ error: 'Follow request not found' });
   db.followRequests = db.followRequests.filter(x => x.id !== r.id);
   if (!db.follows.some(f => f.followerId === r.fromId && f.followingId === req.user.id)) {
-    db.follows.push({ followerId: r.fromId, followingId: req.user.id });
+    db.follows.push({ followerId: r.fromId, followingId: req.user.id, createdAt: now() });
   }
   notify(r.fromId, req.user.id, 'follow', '', 'accepted your follow request');
   await persist();
@@ -1721,52 +1973,88 @@ app.post('/api/me/resend-verification', auth, rateLimit({ windowMs: 3600e3, max:
 }));
 app.post('/api/me/logout-all', auth, wrap(async (req, res) => {
   req.user.tokenVersion = (req.user.tokenVersion || 0) + 1;
+  (db.sessions || []).forEach(x => { if (x.userId === req.user.id && x.id !== req.sessionId) x.revokedAt = now(); });
+  const sess = await createSession(req, req.user);
   await persist();
-  res.json({ ok: true, token: signToken(req.user), message: 'All other sessions have been signed out.' });
+  res.json({ ok: true, token: signToken(req.user, sess.id), message: 'All other sessions have been signed out.' });
 }));
 
-// ---------------- push notifications (Web Push, VAPID-gated) ----------------
-// Works only when VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY / VAPID_SUBJECT env
-// vars are set on the server; otherwise every endpoint reports disabled and
-// the app keeps using in-app notifications. No keys are ever hardcoded.
-function pushConfigured() {
-  return !!(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY);
+// ---------------- push notifications (Web Push) ----------------
+// Keys come from VAPID_* env vars when set. Otherwise the server generates
+// its own VAPID key pair once and stores it server-side (appmeta collection);
+// only the public key is ever sent to browsers. No keys are hardcoded and
+// none are ever returned by any endpoint except the public key.
+let pushKeysCache = null;
+async function ensurePushKeys() {
+  if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+    return { publicKey: process.env.VAPID_PUBLIC_KEY, privateKey: process.env.VAPID_PRIVATE_KEY,
+      subject: process.env.VAPID_SUBJECT || 'mailto:admin@circle.local', source: 'env' };
+  }
+  if (pushKeysCache) return pushKeysCache;
+  if (!db) return null;
+  if (!Array.isArray(db.appmeta)) db.appmeta = [];
+  let rec = db.appmeta.find(x => x.id === 'vapid');
+  if (!rec) {
+    try {
+      const wp = require('web-push');
+      const keys = wp.generateVAPIDKeys();
+      rec = { id: 'vapid', publicKey: keys.publicKey, privateKey: keys.privateKey,
+        subject: process.env.VAPID_SUBJECT || 'mailto:admin@circle.local', createdAt: now() };
+      db.appmeta.push(rec);
+      await persist();
+    } catch (e) { console.error('VAPID generation failed:', e.message); return null; }
+  }
+  pushKeysCache = { publicKey: rec.publicKey, privateKey: rec.privateKey, subject: rec.subject, source: 'generated' };
+  return pushKeysCache;
 }
-let webpushLib = null;
-function getWebPush() {
-  if (!pushConfigured()) return null;
-  if (!webpushLib) {
+function pushConfigured() {
+  return !!(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) ||
+    !!pushKeysCache || !!((db && db.appmeta) || []).find(x => x.id === 'vapid');
+}
+let webpushLib = null, webpushKeyId = '';
+async function getWebPush() {
+  const keys = await ensurePushKeys();
+  if (!keys) return null;
+  const keyId = keys.publicKey.slice(0, 16);
+  if (!webpushLib || webpushKeyId !== keyId) {
     try {
       webpushLib = require('web-push');
-      webpushLib.setVapidDetails(
-        process.env.VAPID_SUBJECT || 'mailto:admin@circle.local',
-        process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
+      webpushLib.setVapidDetails(keys.subject, keys.publicKey, keys.privateKey);
+      webpushKeyId = keyId;
     } catch (e) { console.error('Web push unavailable:', e.message); webpushLib = null; }
   }
   return webpushLib;
 }
 async function sendPush(userId, payload) {
-  const wp = getWebPush();
+  const target = db && db.users.find(u => u.id === userId);
+  if (target) { ensureSettings(target); if (target.settings.pushEnabled === false) return; }
+  const wp = await getWebPush();
   if (!wp || !db) return;
   const subs = (db.pushSubscriptions || []).filter(x => x.userId === userId);
+  let pruned = false;
   for (const sub of subs) {
     try { await wp.sendNotification(sub.subscription, JSON.stringify(payload)); }
     catch (e) {
       if (e.statusCode === 404 || e.statusCode === 410) {
         db.pushSubscriptions = db.pushSubscriptions.filter(x => x.id !== sub.id);
+        pruned = true;
       }
     }
   }
+  if (pruned) persist().catch(() => {});
 }
-app.get('/api/push/config', (req, res) => {
-  res.json({ enabled: pushConfigured(), publicKey: pushConfigured() ? process.env.VAPID_PUBLIC_KEY : null });
-});
+app.get('/api/push/config', wrap(async (req, res) => {
+  const keys = await ensurePushKeys();
+  res.json({ enabled: !!keys, publicKey: keys ? keys.publicKey : null });
+}));
 app.post('/api/push/subscribe', auth, wrap(async (req, res) => {
-  if (!pushConfigured()) return res.status(503).json({ error: 'Push notifications are not configured on the server yet.' });
+  const keys = await ensurePushKeys();
+  if (!keys) return res.status(503).json({ error: 'Push notifications are not available on the server yet.' });
   const subscription = req.body?.subscription;
   if (!subscription || !subscription.endpoint || !subscription.keys) return res.status(400).json({ error: 'Invalid push subscription' });
   db.pushSubscriptions = (db.pushSubscriptions || []).filter(x => !(x.userId === req.user.id && x.subscription.endpoint === subscription.endpoint));
   db.pushSubscriptions.push({ id: uid('push'), userId: req.user.id, subscription, createdAt: now() });
+  ensureSettings(req.user).pushEnabled = true;
   await persist();
   res.json({ ok: true });
 }));
@@ -1775,6 +2063,12 @@ app.delete('/api/push/subscribe', auth, wrap(async (req, res) => {
   db.pushSubscriptions = (db.pushSubscriptions || []).filter(x => !(x.userId === req.user.id && x.subscription.endpoint === endpoint));
   await persist();
   res.json({ ok: true });
+}));
+app.post('/api/push/test', auth, wrap(async (req, res) => {
+  const subs = (db.pushSubscriptions || []).filter(x => x.userId === req.user.id);
+  if (!subs.length) return res.status(400).json({ error: 'No push subscription on this account yet. Turn push on first.' });
+  await sendPush(req.user.id, { title: 'CIRCLE', body: 'Push notifications are working.', url: '/' });
+  res.json({ ok: true, devices: subs.length });
 }));
 
 // ---------------- DM reactions + group chats ----------------
@@ -1898,7 +2192,597 @@ app.delete('/api/admin/users/:id', auth, adminOnly, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'CIRCLE', version: '6.2.2', database: dbMode }));
+// ---------------- chunked video upload (bigger videos, real progress) ----------------
+// A single request body dies at the serverless ~4.5MB limit, which capped
+// gallery videos at 3MB. Chunked upload sends the file in ~1.5MB pieces and
+// assembles it server-side, so videos up to 25MB upload reliably with honest
+// per-chunk progress. Media still lives in the database (no external storage
+// keys are configured); that limit is stated in the UI/report.
+const UPLOAD_MAX = 25 * 1024 * 1024;
+const UPLOAD_CHUNK = 1536000; // bytes per chunk (base64 stays ~2MB per request)
+function discardUpload(uploadId) {
+  db.uploads = (db.uploads || []).filter(u => u.id !== uploadId);
+  db.uploadchunks = (db.uploadchunks || []).filter(c => c.uploadId !== uploadId);
+}
+function assembleUpload(user, uploadId) {
+  const up = (db.uploads || []).find(u => u.id === uploadId && u.userId === user.id);
+  if (!up) return null;
+  const chunks = (db.uploadchunks || []).filter(c => c.uploadId === uploadId)
+    .sort((a, b) => a.index - b.index);
+  if (chunks.length !== up.totalChunks) return null;
+  const parts = [];
+  for (let i = 0; i < up.totalChunks; i++) {
+    if (!chunks[i] || chunks[i].index !== i) return null;
+    parts.push(Buffer.from(chunks[i].data, 'base64'));
+  }
+  const buf = Buffer.concat(parts);
+  if (buf.length !== up.size) return null;
+  const kind = up.mime === 'video/webm' ? 'webm' : 'mp4';
+  const head = 'data:' + up.mime + ';base64,' + buf.subarray(0, 64).toString('base64');
+  if (!dataUriMagicOk(head, kind)) return null;
+  return { id: up.id, dataUrl: 'data:' + up.mime + ';base64,' + buf.toString('base64') };
+}
+app.post('/api/uploads/init', auth, rateLimit({ windowMs: 10*60e3, max: 30, key: userKey('upload') }), wrap(async (req, res) => {
+  const size = Math.round(Number(req.body?.size) || 0);
+  const mime = String(req.body?.mime || '').toLowerCase();
+  if (!['video/mp4','video/webm','video/quicktime','video/x-m4v','video/3gpp'].includes(mime)) {
+    return res.status(400).json({ error: 'Only MP4, MOV or WebM videos can be uploaded.' });
+  }
+  if (!size || size > UPLOAD_MAX) return res.status(400).json({ error: 'Videos must be under 25 MB. Trim the video or lower its quality, then try again.' });
+  // Drop this user's stale unfinished uploads (older than 2 hours).
+  const stale = (db.uploads || []).filter(u => u.userId === req.user.id && Date.now() - new Date(u.createdAt).getTime() > 2 * 3600e3);
+  stale.forEach(u => discardUpload(u.id));
+  const totalChunks = Math.ceil(size / UPLOAD_CHUNK);
+  const up = { id: uid('up'), userId: req.user.id, name: String(req.body?.name || 'Video').slice(0, 120),
+    mime, size, totalChunks, createdAt: now() };
+  if (!Array.isArray(db.uploads)) db.uploads = [];
+  db.uploads.push(up);
+  await persist();
+  res.status(201).json({ uploadId: up.id, chunkSize: UPLOAD_CHUNK, totalChunks, maxBytes: UPLOAD_MAX });
+}));
+app.post('/api/uploads/:id/chunk', auth, rateLimit({ windowMs: 10*60e3, max: 600, key: userKey('chunk') }), wrap(async (req, res) => {
+  const up = (db.uploads || []).find(u => u.id === req.params.id && u.userId === req.user.id);
+  if (!up) return res.status(404).json({ error: 'Upload not found. Please choose the video again.' });
+  const index = Math.round(Number(req.body?.index));
+  const data = String(req.body?.data || '');
+  if (!(index >= 0 && index < up.totalChunks)) return res.status(400).json({ error: 'Invalid upload chunk.' });
+  if (!/^[A-Za-z0-9+/=]+$/.test(data) || data.length > 2200000) return res.status(400).json({ error: 'Invalid upload chunk.' });
+  if (!Array.isArray(db.uploadchunks)) db.uploadchunks = [];
+  db.uploadchunks = db.uploadchunks.filter(c => !(c.uploadId === up.id && c.index === index));
+  db.uploadchunks.push({ id: up.id + ':' + index, uploadId: up.id, userId: req.user.id, index, data, createdAt: now() });
+  await persist();
+  const received = db.uploadchunks.filter(c => c.uploadId === up.id).length;
+  res.json({ ok: true, received, totalChunks: up.totalChunks });
+}));
+app.delete('/api/uploads/:id', auth, wrap(async (req, res) => {
+  const up = (db.uploads || []).find(u => u.id === req.params.id && u.userId === req.user.id);
+  if (up) { discardUpload(up.id); await persist(); }
+  res.json({ ok: true });
+}));
+
+// ---------------- story poll / question ----------------
+app.post('/api/stories/:id/vote', auth, wrap(async (req, res) => {
+  const story = db.stories.find(x => x.id === req.params.id);
+  if (!story || !story.poll || !canViewStory(req.user, story)) return res.status(404).json({ error: 'Story poll not found' });
+  const idx = Math.round(Number(req.body?.option));
+  if (!(idx >= 0 && idx < story.poll.options.length)) return res.status(400).json({ error: 'Pick an option' });
+  if (!story.poll.votes || typeof story.poll.votes !== 'object') story.poll.votes = {};
+  story.poll.votes[req.user.id] = idx;
+  await persist();
+  const counts = story.poll.options.map((_, i) => Object.values(story.poll.votes).filter(v => v === i).length);
+  res.json({ ok: true, counts, myVote: idx, totalVotes: Object.keys(story.poll.votes).length });
+}));
+app.post('/api/stories/:id/answer', auth, rateLimit({ windowMs: 10*60e3, max: 60, key: userKey('dm') }), wrap(async (req, res) => {
+  const story = db.stories.find(x => x.id === req.params.id);
+  if (!story || !story.question || !canViewStory(req.user, story)) return res.status(404).json({ error: 'Story question not found' });
+  if (story.authorId === req.user.id) return res.status(400).json({ error: 'This is your own story question' });
+  const answer = String(req.body?.answer || '').trim().slice(0, 500);
+  if (!answer) return res.status(400).json({ error: 'Write an answer first' });
+  const message = { id: uid('m'), fromId: req.user.id, toId: story.authorId,
+    text: 'Story question: “' + story.question.prompt + '”\nAnswer: ' + answer,
+    type: 'text', audioUrl: '', imageUrl: '', duration: 0, reactions: [], replyTo: null, read: false, createdAt: now() };
+  db.messages.push(message);
+  notify(story.authorId, req.user.id, 'message', '', 'answered your story question');
+  await persist();
+  res.status(201).json({ ok: true, message: publicMessage(message, req.user) });
+}));
+
+// ---------------- chat edit / delete / pin ----------------
+function findOwnMessage(req) {
+  const msg = (db.messages || []).find(m => m.id === req.params.id);
+  if (!msg || msg.fromId !== req.user.id) return null;
+  return msg;
+}
+app.put('/api/message-items/:id', auth, wrap(async (req, res) => {
+  const msg = findOwnMessage(req);
+  if (!msg) return res.status(404).json({ error: 'Message not found' });
+  if (msg.deleted) return res.status(400).json({ error: 'Deleted messages cannot be edited' });
+  if (msg.type !== 'text') return res.status(400).json({ error: 'Only text messages can be edited' });
+  if (Date.now() - new Date(msg.createdAt).getTime() > 15 * 60e3) {
+    return res.status(400).json({ error: 'Messages can only be edited within 15 minutes.' });
+  }
+  const text = String(req.body?.text || '').trim().slice(0, 1000);
+  if (!text) return res.status(400).json({ error: 'Write a message first' });
+  msg.text = text; msg.editedAt = now();
+  await persist();
+  res.json({ message: publicMessage(msg, req.user) });
+}));
+app.delete('/api/message-items/:id', auth, wrap(async (req, res) => {
+  const msg = findOwnMessage(req);
+  if (!msg) return res.status(404).json({ error: 'Message not found' });
+  msg.deleted = true; msg.text = ''; msg.imageUrl = ''; msg.audioUrl = ''; msg.type = 'text';
+  await persist();
+  res.json({ message: publicMessage(msg, req.user) });
+}));
+
+// ---------------- account: 2FA, sessions, data export ----------------
+app.post('/api/auth/2fa/verify', rateLimit({ windowMs: 15*60e3, max: 15, key: ipKey('2fa') }), wrap(async (req, res) => {
+  const user = readTempToken(req.body?.tempToken);
+  if (!user) return res.status(401).json({ error: 'That sign-in step expired. Please log in again.' });
+  if (user.suspended) return res.status(403).json({ error: 'This account has been suspended by the CIRCLE admin.' });
+  const code = String(req.body?.code || '').trim();
+  let ok = verifyTotp(user, code);
+  if (!ok && Array.isArray(user.recoveryCodeHashes)) {
+    const hash = hashResetToken(code.toUpperCase().replace(/[^A-Z0-9]/g, ''));
+    const idx = user.recoveryCodeHashes.indexOf(hash);
+    if (idx >= 0) { user.recoveryCodeHashes.splice(idx, 1); ok = true; }
+  }
+  if (!ok) return res.status(401).json({ error: 'That code is not correct. Try the next code from your authenticator app.' });
+  const sess = await createSession(req, user);
+  await persist();
+  res.json({ token: signToken(user, sess.id), user: publicUser(user, user) });
+}));
+app.post('/api/me/2fa/setup', auth, wrap(async (req, res) => {
+  if (!verifyPassword(String(req.body?.password || ''), req.user.password)) {
+    return res.status(401).json({ error: 'Enter your current password to set up two-factor authentication.' });
+  }
+  if (req.user.totpEnabled) return res.status(400).json({ error: 'Two-factor authentication is already on. Turn it off first to set it up again.' });
+  const secret = base32Encode(crypto.randomBytes(20));
+  req.user.totpPendingSecret = secret;
+  await persist();
+  const label = encodeURIComponent('CIRCLE:' + req.user.username);
+  res.json({ secret, otpauthUrl: `otpauth://totp/${label}?secret=${secret}&issuer=CIRCLE&digits=6&period=30`,
+    message: 'Add this setup key in your authenticator app, then enter the 6-digit code to turn it on.' });
+}));
+app.post('/api/me/2fa/enable', auth, wrap(async (req, res) => {
+  const secret = req.user.totpPendingSecret;
+  if (!secret) return res.status(400).json({ error: 'Start two-factor setup first.' });
+  const probe = { totpSecret: secret };
+  if (!verifyTotp(probe, req.body?.code)) return res.status(401).json({ error: 'That code is not correct. Check your authenticator app and try again.' });
+  req.user.totpSecret = secret;
+  req.user.totpPendingSecret = '';
+  req.user.totpEnabled = true;
+  const recoveryCodes = Array.from({ length: 8 }, () =>
+    crypto.randomBytes(5).toString('hex').toUpperCase().replace(/(.{5})/, '$1-'));
+  req.user.recoveryCodeHashes = recoveryCodes.map(c => hashResetToken(c.replace(/[^A-Z0-9]/g, '')));
+  await persist();
+  res.json({ ok: true, recoveryCodes,
+    message: 'Two-factor authentication is on. Save these recovery codes somewhere safe — each works once.' });
+}));
+app.post('/api/me/2fa/disable', auth, wrap(async (req, res) => {
+  if (!verifyPassword(String(req.body?.password || ''), req.user.password)) {
+    return res.status(401).json({ error: 'Enter your current password to turn off two-factor authentication.' });
+  }
+  if (req.user.totpEnabled && !verifyTotp(req.user, req.body?.code)) {
+    return res.status(401).json({ error: 'Enter a current authenticator code to turn it off.' });
+  }
+  req.user.totpEnabled = false; req.user.totpSecret = ''; req.user.totpPendingSecret = '';
+  req.user.recoveryCodeHashes = [];
+  await persist();
+  res.json({ ok: true });
+}));
+app.get('/api/me/sessions', auth, (req, res) => {
+  const sessions = (db.sessions || []).filter(x => x.userId === req.user.id && !x.revokedAt)
+    .sort((a, b) => new Date(b.lastSeenAt || b.createdAt) - new Date(a.lastSeenAt || a.createdAt))
+    .map(x => ({ id: x.id, device: x.device, createdAt: x.createdAt, lastSeenAt: x.lastSeenAt,
+      current: x.id === req.sessionId }));
+  res.json({ sessions });
+});
+app.delete('/api/me/sessions/:id', auth, wrap(async (req, res) => {
+  const sess = (db.sessions || []).find(x => x.id === req.params.id && x.userId === req.user.id);
+  if (!sess) return res.status(404).json({ error: 'Session not found' });
+  sess.revokedAt = now();
+  await persist();
+  res.json({ ok: true, current: sess.id === req.sessionId });
+}));
+app.get('/api/me/export', auth, (req, res) => {
+  const u = req.user;
+  const data = {
+    exportedAt: now(), app: 'CIRCLE',
+    profile: { id: u.id, name: u.name, username: u.username, email: u.email, bio: u.bio || '',
+      location: u.location || '', website: u.website || '', createdAt: u.createdAt,
+      emailVerified: !!u.emailVerified, twoFactorEnabled: !!u.totpEnabled },
+    settings: ensureSettings(u),
+    posts: sortedPosts(db.posts.filter(p => p.authorId === u.id)).map(p => publicPost(p, u)),
+    stories: db.stories.filter(s => s.authorId === u.id)
+      .map(s => ({ id: s.id, caption: s.caption || '', audience: s.audience, createdAt: s.createdAt })),
+    messages: (db.messages || []).filter(m => m.fromId === u.id || m.toId === u.id ||
+      (m.groupId && (db.groups || []).some(g => g.id === m.groupId && g.memberIds.includes(u.id))))
+      .map(m => publicMessage(m, u)),
+    notifications: db.notifications.filter(n => n.userId === u.id),
+    followers: db.follows.filter(f => f.followingId === u.id).map(f => f.followerId),
+    following: db.follows.filter(f => f.followerId === u.id).map(f => f.followingId),
+    bookmarks: db.bookmarks.filter(b => b.userId === u.id).map(b => b.postId),
+    sessions: (db.sessions || []).filter(x => x.userId === u.id)
+      .map(x => ({ device: x.device, createdAt: x.createdAt, lastSeenAt: x.lastSeenAt, revokedAt: x.revokedAt }))
+  };
+  res.setHeader('Content-Disposition', 'attachment; filename="circle-my-data.json"');
+  res.json(data);
+});
+
+// ---------------- v6.3 enhancements: collab, views, creator, shop, live,
+// events, communities, AMA, birthdays, memories, suggestions ----------------
+app.post('/api/posts/:id/collab', auth, wrap(async (req, res) => {
+  const post = db.posts.find(p => p.id === req.params.id);
+  if (!post || !post.collab || post.collab.userId !== req.user.id) return res.status(404).json({ error: 'Collaboration invite not found' });
+  post.collab.status = req.body?.accept ? 'accepted' : 'declined';
+  if (req.body?.accept) notify(post.authorId, req.user.id, 'collab', post.id, 'accepted your collaboration invite');
+  await persist();
+  res.json({ post: publicPost(post, req.user) });
+}));
+app.post('/api/posts/:id/vote', auth, wrap(async (req, res) => {
+  const post = db.posts.find(p => p.id === req.params.id);
+  if (!post || !post.poll || !canInteractWithPost(req.user, post)) return res.status(404).json({ error: 'Poll not found' });
+  const idx = Math.round(Number(req.body?.option));
+  if (!(idx >= 0 && idx < post.poll.options.length)) return res.status(400).json({ error: 'Pick an option' });
+  if (!post.poll.votes || typeof post.poll.votes !== 'object') post.poll.votes = {};
+  post.poll.votes[req.user.id] = idx;
+  await persist();
+  res.json({ post: publicPost(post, req.user) });
+}));
+app.post('/api/posts/:id/view', auth, wrap(async (req, res) => {
+  const post = db.posts.find(p => p.id === req.params.id);
+  if (!post || !canInteractWithPost(req.user, post)) return res.status(404).json({ error: 'Post not found' });
+  if (post.authorId === req.user.id) return res.json({ ok: true, counted: false });
+  if (!Array.isArray(db.postviews)) db.postviews = [];
+  // One counted view per person per post per day — real reach, not refresh spam.
+  const day = new Date().toISOString().slice(0, 10);
+  const exists = db.postviews.some(v => v.postId === post.id && v.userId === req.user.id && v.day === day);
+  if (!exists) { db.postviews.push({ id: uid('pv'), postId: post.id, userId: req.user.id, day, createdAt: now() }); await persist(); }
+  res.json({ ok: true, counted: !exists,
+    viewsCount: db.postviews.filter(v => v.postId === post.id).length });
+}));
+app.get('/api/me/creator', auth, (req, res) => {
+  const mine = db.posts.filter(p => p.authorId === req.user.id && isPublished(p));
+  const myIds = new Set(mine.map(p => p.id));
+  const views = (db.postviews || []).filter(v => myIds.has(v.postId));
+  const days = [];
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date(Date.now() - i * 86400e3);
+    const key = d.toISOString().slice(0, 10);
+    days.push({ day: key,
+      views: views.filter(v => v.day === key).length,
+      posts: mine.filter(p => String(p.createdAt).slice(0, 10) === key).length,
+      followers: db.follows.filter(f => f.followingId === req.user.id && f.createdAt && String(f.createdAt).slice(0, 10) === key).length });
+  }
+  res.json({
+    posts: mine.length,
+    totalViews: views.length,
+    uniqueViewers: new Set(views.map(v => v.userId)).size,
+    likes: db.likes.filter(l => myIds.has(l.postId)).length,
+    comments: db.comments.filter(c => myIds.has(c.postId)).length,
+    followers: db.follows.filter(f => f.followingId === req.user.id).length,
+    following: db.follows.filter(f => f.followerId === req.user.id).length,
+    topPosts: [...mine].map(p => ({ id: p.id, content: (p.content || '').slice(0, 80),
+        views: views.filter(v => v.postId === p.id).length,
+        likes: db.likes.filter(l => l.postId === p.id).length,
+        comments: db.comments.filter(c => c.postId === p.id).length }))
+      .sort((a, b) => b.views - a.views).slice(0, 5),
+    days
+  });
+});
+app.get('/api/me/memories', auth, (req, res) => {
+  const today = new Date();
+  const mmdd = String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+  const memories = sortedPosts(db.posts.filter(p => p.authorId === req.user.id && isPublished(p) &&
+    String(p.createdAt).slice(5, 10) === mmdd &&
+    new Date(p.createdAt).getFullYear() < today.getFullYear()))
+    .map(p => publicPost(p, req.user));
+  res.json({ memories });
+});
+app.get('/api/me/birthdays', auth, (req, res) => {
+  const followingIds = new Set(db.follows.filter(f => f.followerId === req.user.id).map(f => f.followingId));
+  const fmt = d => String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  const today = fmt(new Date()), tomorrow = fmt(new Date(Date.now() + 86400e3));
+  const list = db.users.filter(u => followingIds.has(u.id) && u.birthday && u.showBirthday !== false &&
+    (u.birthday === today || u.birthday === tomorrow))
+    .map(u => ({ user: publicUser(u, req.user), when: u.birthday === today ? 'today' : 'tomorrow' }));
+  res.json({ birthdays: list });
+});
+app.get('/api/me/scheduled-stories', auth, (req, res) => {
+  const stories = db.stories.filter(s => s.authorId === req.user.id && s.publishAt && new Date(s.publishAt).getTime() > Date.now())
+    .map(s => ({ id: s.id, caption: s.caption || '', publishAt: s.publishAt, audience: s.audience }));
+  res.json({ stories });
+});
+app.post('/api/admin/users/:id/verified', auth, adminOnly, wrap(async (req, res) => {
+  const target = db.users.find(u => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+  target.verified = !!req.body?.verified;
+  await persist();
+  res.json({ user: publicUser(target, req.user) });
+}));
+// Smart caption / reply suggestions: template + real trending-hashtag data.
+// Honest label — no vision model runs here.
+app.post('/api/suggest/caption', auth, (req, res) => {
+  const hint = String(req.body?.hint || '').toLowerCase();
+  const counts = {};
+  for (const p of db.posts.filter(isPublished)) {
+    for (const m of p.content.matchAll(/#(\w+)/g)) counts[m[1]] = (counts[m[1]] || 0) + 1;
+  }
+  const trending = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([t]) => '#' + t);
+  const mood = req.body?.mood || '';
+  const templates = {
+    bright: ['Sunshine, good vibes and a brand new day.', 'Bright days, brighter plans.'],
+    calm: ['Slow moments, clear mind.', 'Peace looks good on today.'],
+    bold: ['New energy. Same circle, bigger dreams.', 'Stepping out with confidence today.'],
+    nature: ['Nature always knows how to reset the mind.', 'Fresh air and open skies.'],
+    food: ['Good food, good people, good day.', 'Today tasted amazing.'],
+    work: ['Building, learning, shipping — one day at a time.', 'Work in progress, progress in work.']
+  };
+  const pool = templates[mood] || ['A moment worth sharing with my circle.', 'New post, same circle — tell me what you think.'];
+  const keywordTags = hint.split(/[^a-z0-9]+/).filter(w => w.length > 3).slice(0, 3).map(w => '#' + w);
+  const tags = [...new Set([...keywordTags, ...trending])].slice(0, 6).join(' ');
+  res.json({ suggestions: pool.map(t => (t + ' ' + tags).trim()), trending });
+});
+app.post('/api/suggest/replies', auth, (req, res) => {
+  const text = String(req.body?.text || '').toLowerCase();
+  let replies = ['Thank you so much!', 'Really appreciate that.', 'Glad you liked it!'];
+  if (text.includes('?')) replies = ['Great question — let me share more soon.', 'Yes, exactly!', 'Good point, thanks for asking.'];
+  else if (/nice|great|awesome|love|beautiful|amazing/.test(text)) replies = ['Thank you! Means a lot.', 'So glad you liked it!', 'You made my day, thank you.'];
+  else if (/how|tutorial|teach|learn/.test(text)) replies = ['I will make a detailed post on this soon.', 'Start small and stay consistent — happy to help.'];
+  res.json({ replies });
+});
+// Shop: product posts + order requests (DM to seller; no payment processing).
+function publicProduct(prod, viewer) {
+  const seller = db.users.find(u => u.id === prod.sellerId);
+  return { id: prod.id, title: prod.title, description: prod.description || '', price: prod.price,
+    currency: prod.currency || 'PKR', imageUrl: mediaRef(prod.imageUrl, `/api/media/product/${prod.id}/image`),
+    seller: seller ? publicUser(seller, viewer) : null, createdAt: prod.createdAt, isMine: !!(viewer && viewer.id === prod.sellerId) };
+}
+app.get('/api/shop', optionalAuth, (req, res) => {
+  const products = [...(db.products || [])].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .slice(0, 60).map(p => publicProduct(p, req.user)).filter(p => p.seller);
+  res.json({ products });
+});
+app.post('/api/shop', auth, rateLimit({ windowMs: 3600e3, max: 30, key: userKey('shop') }), wrap(async (req, res) => {
+  const title = String(req.body?.title || '').trim().slice(0, 90);
+  const price = Math.round(Number(req.body?.price) || 0);
+  if (!title) return res.status(400).json({ error: 'Give your product a title' });
+  if (!price || price < 1 || price > 100000000) return res.status(400).json({ error: 'Enter a valid price' });
+  const imageUrl = cleanImage(req.body?.imageUrl);
+  if (imageUrl === null) return res.status(400).json({ error: 'Product photo is invalid or too large' });
+  const prod = { id: uid('prod'), sellerId: req.user.id, title,
+    description: String(req.body?.description || '').trim().slice(0, 500), price,
+    currency: ['PKR','USD','EUR','GBP'].includes(req.body?.currency) ? req.body.currency : 'PKR',
+    imageUrl: imageUrl || '', createdAt: now() };
+  if (!Array.isArray(db.products)) db.products = [];
+  db.products.push(prod);
+  await persist();
+  res.status(201).json({ product: publicProduct(prod, req.user) });
+}));
+app.delete('/api/shop/:id', auth, wrap(async (req, res) => {
+  const prod = (db.products || []).find(p => p.id === req.params.id);
+  if (!prod) return res.status(404).json({ error: 'Product not found' });
+  if (prod.sellerId !== req.user.id && req.user.role !== 'admin') return res.status(403).json({ error: 'Not allowed' });
+  db.products = db.products.filter(p => p.id !== prod.id);
+  await persist();
+  res.json({ ok: true });
+}));
+app.post('/api/shop/:id/order', auth, rateLimit({ windowMs: 3600e3, max: 30, key: userKey('order') }), wrap(async (req, res) => {
+  const prod = (db.products || []).find(p => p.id === req.params.id);
+  if (!prod) return res.status(404).json({ error: 'Product not found' });
+  if (prod.sellerId === req.user.id) return res.status(400).json({ error: 'This is your own product' });
+  const note = String(req.body?.note || '').trim().slice(0, 300);
+  const order = { id: uid('ord'), productId: prod.id, buyerId: req.user.id, sellerId: prod.sellerId,
+    note, status: 'requested', createdAt: now() };
+  if (!Array.isArray(db.orders)) db.orders = [];
+  db.orders.push(order);
+  db.messages.push({ id: uid('m'), fromId: req.user.id, toId: prod.sellerId,
+    text: 'Order request: ' + prod.title + ' (' + prod.currency + ' ' + prod.price.toLocaleString() + ')' + (note ? '\n' + note : ''),
+    type: 'text', audioUrl: '', imageUrl: '', duration: 0, reactions: [], replyTo: null, read: false, createdAt: now() });
+  notify(prod.sellerId, req.user.id, 'message', '', 'sent an order request for ' + prod.title);
+  await persist();
+  res.status(201).json({ ok: true, order });
+}));
+// Events with RSVP.
+function publicEvent(ev, viewer) {
+  const host = db.users.find(u => u.id === ev.hostId);
+  return { id: ev.id, title: ev.title, description: ev.description || '', place: ev.place || '',
+    startsAt: ev.startsAt, host: host ? publicUser(host, viewer) : null,
+    yesCount: Object.values(ev.rsvps || {}).filter(v => v === 'yes').length,
+    noCount: Object.values(ev.rsvps || {}).filter(v => v === 'no').length,
+    myRsvp: viewer && ev.rsvps ? (ev.rsvps[viewer.id] || null) : null, createdAt: ev.createdAt };
+}
+app.get('/api/events', optionalAuth, (req, res) => {
+  const events = [...(db.events || [])].filter(e => new Date(e.startsAt).getTime() > Date.now() - 86400e3)
+    .sort((a, b) => new Date(a.startsAt) - new Date(b.startsAt)).slice(0, 50)
+    .map(e => publicEvent(e, req.user)).filter(e => e.host);
+  res.json({ events });
+});
+app.post('/api/events', auth, rateLimit({ windowMs: 3600e3, max: 20, key: userKey('event') }), wrap(async (req, res) => {
+  const title = String(req.body?.title || '').trim().slice(0, 100);
+  const t = new Date(req.body?.startsAt || '').getTime();
+  if (!title) return res.status(400).json({ error: 'Give your event a title' });
+  if (!t || t <= Date.now()) return res.status(400).json({ error: 'Pick a future date and time' });
+  const ev = { id: uid('ev'), hostId: req.user.id, title,
+    description: String(req.body?.description || '').trim().slice(0, 500),
+    place: String(req.body?.place || '').trim().slice(0, 120),
+    startsAt: new Date(t).toISOString(), rsvps: { [req.user.id]: 'yes' }, createdAt: now() };
+  if (!Array.isArray(db.events)) db.events = [];
+  db.events.push(ev);
+  await persist();
+  res.status(201).json({ event: publicEvent(ev, req.user) });
+}));
+app.post('/api/events/:id/rsvp', auth, wrap(async (req, res) => {
+  const ev = (db.events || []).find(e => e.id === req.params.id);
+  if (!ev) return res.status(404).json({ error: 'Event not found' });
+  const answer = ['yes','no'].includes(req.body?.answer) ? req.body.answer : null;
+  if (!answer) return res.status(400).json({ error: 'Choose yes or no' });
+  if (!ev.rsvps || typeof ev.rsvps !== 'object') ev.rsvps = {};
+  ev.rsvps[req.user.id] = answer;
+  await persist();
+  res.json({ event: publicEvent(ev, req.user) });
+}));
+// Communities (topic groups with their own posts).
+function publicCommunity(c, viewer) {
+  return { id: c.id, name: c.name, topic: c.topic || '', description: c.description || '',
+    membersCount: c.memberIds.length, isMember: !!(viewer && c.memberIds.includes(viewer.id)),
+    createdBy: c.createdBy, createdAt: c.createdAt,
+    postsCount: db.posts.filter(p => p.communityId === c.id && isPublished(p)).length };
+}
+app.get('/api/communities', optionalAuth, (req, res) => {
+  res.json({ communities: (db.communities || []).map(c => publicCommunity(c, req.user)) });
+});
+app.post('/api/communities', auth, rateLimit({ windowMs: 3600e3, max: 10, key: userKey('community') }), wrap(async (req, res) => {
+  const name = String(req.body?.name || '').trim().slice(0, 70);
+  if (!name) return res.status(400).json({ error: 'Give your community a name' });
+  const comm = { id: uid('comm'), name, topic: String(req.body?.topic || '').trim().slice(0, 50),
+    description: String(req.body?.description || '').trim().slice(0, 300),
+    memberIds: [req.user.id], createdBy: req.user.id, createdAt: now() };
+  if (!Array.isArray(db.communities)) db.communities = [];
+  db.communities.push(comm);
+  await persist();
+  res.status(201).json({ community: publicCommunity(comm, req.user) });
+}));
+app.post('/api/communities/:id/join', auth, wrap(async (req, res) => {
+  const comm = (db.communities || []).find(c => c.id === req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const idx = comm.memberIds.indexOf(req.user.id);
+  if (idx >= 0) comm.memberIds.splice(idx, 1); else comm.memberIds.push(req.user.id);
+  await persist();
+  res.json({ community: publicCommunity(comm, req.user) });
+}));
+app.get('/api/communities/:id/posts', optionalAuth, (req, res) => {
+  const comm = (db.communities || []).find(c => c.id === req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Community not found' });
+  const posts = sortedPosts(db.posts.filter(p => p.communityId === comm.id && isPublished(p) &&
+    canViewContent(req.user, db.users.find(u => u.id === p.authorId)))).slice(0, 50)
+    .map(p => publicPost(p, req.user));
+  res.json({ community: publicCommunity(comm, req.user), posts });
+});
+// AMA / question sessions.
+app.get('/api/ama/:username', optionalAuth, (req, res) => {
+  const host = db.users.find(u => u.username === String(req.params.username).toLowerCase());
+  if (!host) return res.status(404).json({ error: 'User not found' });
+  const questions = [...(db.ama || [])].filter(q => q.hostId === host.id)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 50)
+    .map(q => ({ id: q.id, question: q.question, answer: q.answer || '',
+      asker: publicUser(db.users.find(u => u.id === q.askerId), req.user), createdAt: q.createdAt }));
+  res.json({ host: publicUser(host, req.user), questions });
+});
+app.post('/api/ama/:username', auth, rateLimit({ windowMs: 3600e3, max: 30, key: userKey('ama') }), wrap(async (req, res) => {
+  const host = db.users.find(u => u.username === String(req.params.username).toLowerCase());
+  if (!host) return res.status(404).json({ error: 'User not found' });
+  if (host.id === req.user.id) return res.status(400).json({ error: 'You cannot ask yourself' });
+  const question = String(req.body?.question || '').trim().slice(0, 300);
+  if (!question) return res.status(400).json({ error: 'Write a question first' });
+  const q = { id: uid('ama'), hostId: host.id, askerId: req.user.id, question, answer: '', createdAt: now() };
+  if (!Array.isArray(db.ama)) db.ama = [];
+  db.ama.push(q);
+  notify(host.id, req.user.id, 'mention', '', 'asked you a question');
+  await persist();
+  res.status(201).json({ ok: true, question: q });
+}));
+app.post('/api/ama/questions/:id/answer', auth, wrap(async (req, res) => {
+  const q = (db.ama || []).find(x => x.id === req.params.id);
+  if (!q || q.hostId !== req.user.id) return res.status(404).json({ error: 'Question not found' });
+  const answer = String(req.body?.answer || '').trim().slice(0, 1000);
+  if (!answer) return res.status(400).json({ error: 'Write an answer first' });
+  q.answer = answer;
+  // The answer also becomes a feed post so followers see it.
+  const post = { id: uid('p'), authorId: req.user.id,
+    content: 'Q: ' + q.question + '\nA: ' + answer, imageUrl: '', images: [], type: 'post',
+    videoUrl: '', aspect: 'original', status: 'published', scheduledAt: null, location: '', createdAt: now() };
+  db.posts.push(post);
+  notify(q.askerId, req.user.id, 'mention', post.id, 'answered your question');
+  await persist();
+  res.json({ ok: true, post: publicPost(post, req.user) });
+}));
+// Live rooms: WebRTC 1-to-many via polling signaling (small audiences).
+// Honest limit: serverless polling + direct peer connections suit a handful
+// of viewers, not a broadcast platform. Comments/presence are real.
+function publicLive(live, viewer) {
+  const host = db.users.find(u => u.id === live.hostId);
+  return { id: live.id, title: live.title, status: live.status, startedAt: live.startedAt,
+    endedAt: live.endedAt || null, host: host ? publicUser(host, viewer) : null,
+    viewersCount: (live.viewers || []).filter(v => Date.now() - new Date(v.lastSeenAt).getTime() < 30000).length,
+    comments: (live.comments || []).slice(-60).map(c => ({ id: c.id, text: c.text, createdAt: c.createdAt,
+      author: publicUser(db.users.find(u => u.id === c.authorId), viewer) })),
+    isHost: !!(viewer && viewer.id === live.hostId) };
+}
+app.get('/api/live-rooms', optionalAuth, (req, res) => {
+  const rooms = (db.lives || []).filter(l => l.status === 'live' &&
+    Date.now() - new Date(l.startedAt).getTime() < 4 * 3600e3)
+    .map(l => publicLive(l, req.user)).filter(r => r.host);
+  res.json({ rooms });
+});
+app.post('/api/live-rooms', auth, rateLimit({ windowMs: 3600e3, max: 10, key: userKey('live') }), wrap(async (req, res) => {
+  const title = String(req.body?.title || '').trim().slice(0, 100) || 'Live on CIRCLE';
+  (db.lives || []).forEach(l => { if (l.hostId === req.user.id && l.status === 'live') { l.status = 'ended'; l.endedAt = now(); } });
+  const live = { id: uid('live'), hostId: req.user.id, title, status: 'live',
+    startedAt: now(), endedAt: null, viewers: [], comments: [], signals: {} };
+  if (!Array.isArray(db.lives)) db.lives = [];
+  db.lives.push(live);
+  db.follows.filter(f => f.followingId === req.user.id).slice(0, 100)
+    .forEach(f => notify(f.followerId, req.user.id, 'live', '', 'is live now: ' + title));
+  await persist();
+  res.status(201).json({ room: publicLive(live, req.user) });
+}));
+app.get('/api/live-rooms/:id', auth, (req, res) => {
+  const live = (db.lives || []).find(l => l.id === req.params.id);
+  if (!live) return res.status(404).json({ error: 'Live room not found' });
+  if (live.hostId !== req.user.id && live.status === 'live') {
+    if (!Array.isArray(live.viewers)) live.viewers = [];
+    const v = live.viewers.find(x => x.userId === req.user.id);
+    if (v) v.lastSeenAt = now(); else live.viewers.push({ userId: req.user.id, lastSeenAt: now() });
+  }
+  const signal = (live.signals || {})[req.user.id] || null;
+  res.json({ room: publicLive(live, req.user), signal,
+    pendingViewers: live.hostId === req.user.id
+      ? Object.entries(live.signals || {}).filter(([, s]) => s.wantsJoin && !s.offer).map(([userId]) => userId)
+      : [],
+    hostSignals: live.hostId === req.user.id ? (live.signals || {}) : null });
+});
+app.post('/api/live-rooms/:id/signal', auth, wrap(async (req, res) => {
+  const live = (db.lives || []).find(l => l.id === req.params.id);
+  if (!live || live.status !== 'live') return res.status(404).json({ error: 'Live room not found' });
+  if (!live.signals || typeof live.signals !== 'object') live.signals = {};
+  const kind = String(req.body?.kind || '');
+  if (req.user.id === live.hostId) {
+    const viewerId = String(req.body?.viewerId || '');
+    if (!viewerId) return res.status(400).json({ error: 'Viewer missing' });
+    const sig = live.signals[viewerId] || (live.signals[viewerId] = {});
+    if (kind === 'offer') sig.offer = req.body.offer;
+    if (kind === 'ice' && req.body.candidate) { sig.hostIce = sig.hostIce || []; sig.hostIce.push(req.body.candidate); }
+  } else {
+    const sig = live.signals[req.user.id] || (live.signals[req.user.id] = {});
+    if (kind === 'join') sig.wantsJoin = true;
+    if (kind === 'answer') sig.answer = req.body.answer;
+    if (kind === 'ice' && req.body.candidate) { sig.viewerIce = sig.viewerIce || []; sig.viewerIce.push(req.body.candidate); }
+  }
+  await persist();
+  res.json({ ok: true });
+}));
+app.post('/api/live-rooms/:id/comment', auth, rateLimit({ windowMs: 60e3, max: 60, key: userKey('livecomment') }), wrap(async (req, res) => {
+  const live = (db.lives || []).find(l => l.id === req.params.id);
+  if (!live) return res.status(404).json({ error: 'Live room not found' });
+  const text = String(req.body?.text || '').trim().slice(0, 300);
+  if (!text) return res.status(400).json({ error: 'Write a comment first' });
+  if (!Array.isArray(live.comments)) live.comments = [];
+  live.comments.push({ id: uid('lc'), authorId: req.user.id, text, createdAt: now() });
+  await persist();
+  res.status(201).json({ room: publicLive(live, req.user) });
+}));
+app.post('/api/live-rooms/:id/end', auth, wrap(async (req, res) => {
+  const live = (db.lives || []).find(l => l.id === req.params.id);
+  if (!live || live.hostId !== req.user.id) return res.status(404).json({ error: 'Live room not found' });
+  live.status = 'ended'; live.endedAt = now(); live.signals = {};
+  await persist();
+  res.json({ ok: true });
+}));
+
+
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'CIRCLE', version: '6.3.0', database: dbMode }));
 
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'Upload is too large' });

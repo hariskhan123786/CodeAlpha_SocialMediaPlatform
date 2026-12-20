@@ -19,12 +19,13 @@
       "purpose": "any"
     }
   ],
-  "description": "CIRCLE \u2014 social media platform by Haris Khan. Posts, stories, reels, messages and group chats.",
+  "description": "CIRCLE \u2014 social media platform by Haris Khan. Posts, stories, reels, live, shop, events, communities and messages.",
   "scope": "/",
   "shortcuts": [
     {
       "name": "Create post",
-      "url": "/",
+      "short_name": "Create",
+      "url": "/?create=1",
       "icons": [
         {
           "src": "/icon-512.png",
@@ -34,7 +35,30 @@
     },
     {
       "name": "Messages",
-      "url": "/",
+      "short_name": "Messages",
+      "url": "/?view=messages",
+      "icons": [
+        {
+          "src": "/icon-512.png",
+          "sizes": "512x512"
+        }
+      ]
+    },
+    {
+      "name": "Explore",
+      "short_name": "Explore",
+      "url": "/?view=explore",
+      "icons": [
+        {
+          "src": "/icon-512.png",
+          "sizes": "512x512"
+        }
+      ]
+    },
+    {
+      "name": "Reels",
+      "short_name": "Reels",
+      "url": "/?view=reels",
       "icons": [
         {
           "src": "/icon-512.png",
