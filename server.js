@@ -55,6 +55,26 @@ app.use('/api', rateLimit({ windowMs: 10*60e3, max: 2000, key: ipKey('api') }));
 app.use(express.json({ limit: '14mb' }));
 // HTML + service worker must never be served stale (APK WebView kept running
 // the old version); versioned JS/CSS (?v=13) can cache briefly.
+// Final CIRCLE logo icons served from embedded PNG artwork (exact approved
+// logo at every size; registered before static so no stale icon can win).
+try {
+  const LOGO_ICONS = require('./logo-icons');
+  const iconRoutes = {
+    '/logo.png': LOGO_ICONS.logo512, '/icon-512.png': LOGO_ICONS.logo512,
+    '/icon-192.png': LOGO_ICONS.logo192, '/apple-touch-icon.png': LOGO_ICONS.apple180,
+    '/favicon-32.png': LOGO_ICONS.favicon32, '/favicon.ico': LOGO_ICONS.favicon32,
+    '/icon-maskable-512.png': LOGO_ICONS.maskable512,
+    '/icon-maskable-192.png': LOGO_ICONS.maskable192
+  };
+  for (const [route, b64] of Object.entries(iconRoutes)) {
+    const buf = Buffer.from(b64, 'base64');
+    app.get(route, (req, res) => {
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(buf);
+    });
+  }
+} catch (e) { console.error('Logo icons unavailable:', e.message); }
 app.use(express.static(path.join(__dirname, 'public'), {
   setHeaders(res, filePath) {
     if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {

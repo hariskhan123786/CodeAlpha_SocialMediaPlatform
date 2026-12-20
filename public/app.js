@@ -32,7 +32,7 @@ const ICONS = {
 };
 const icon = (name, size) => `<svg ${size?`width="${size}" height="${size}"`:''} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]||''}</svg>`;
 const verifiedBadge = `<svg class="verified" viewBox="0 0 24 24" fill="currentColor"><path d="M12 1.7 14.5 4l3.3-.3 1 3.2 3 1.5-1.3 3.1 1.3 3.1-3 1.5-1 3.2-3.3-.3L12 22.3 9.5 20l-3.3.3-1-3.2-3-1.5L3.5 12.5 2.2 9.4l3-1.5 1-3.2L9.5 4z"/><path d="m9 12.2 2.1 2.1L15.4 10" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-const logoMark = `<svg class="logo-mark" viewBox="0 0 96 96" aria-label="CIRCLE logo"><defs><linearGradient id="lgring" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#FF5A3C"/><stop offset=".52" stop-color="#FFB020"/><stop offset="1" stop-color="#2DD4BF"/></linearGradient></defs><rect x="4" y="4" width="88" height="88" rx="26" fill="#0B0F14"/><rect x="4" y="4" width="88" height="88" rx="26" fill="none" stroke="#26313D" stroke-width="2"/><circle cx="48" cy="48" r="27" fill="none" stroke="url(#lgring)" stroke-width="9" stroke-linecap="round" stroke-dasharray="148 22" transform="rotate(-42 48 48)"/><circle cx="48" cy="48" r="11.5" fill="none" stroke="#F4F7FA" stroke-width="6"/><circle cx="48" cy="48" r="4" fill="#2DD4BF"/><circle cx="72" cy="24" r="6" fill="#FF5A3C" stroke="#0B0F14" stroke-width="3"/></svg>`;
+const logoMark = `<img class="logo-mark" src="/icon-192.png" alt="CIRCLE logo">`;
 const PHOTOS = [
   'photo-1498050108023-c5249f4df085','photo-1522071820081-009f0129c71c','photo-1506905925346-21bda4d32df4',
   'photo-1495474472287-4d71bcdd2085','photo-1519389950473-47ba0277781c','photo-1469474968028-56623f02e42e',

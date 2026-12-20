@@ -1,5 +1,7 @@
 # CIRCLE — Social Media Platform
 
+<p align="center"><img src="public/logo.png" alt="CIRCLE logo" width="160"></p>
+
 **Live demo:** https://circle-social-snowy.vercel.app
 
 **CodeAlpha Full Stack Development Internship — Task 2**

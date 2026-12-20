@@ -1268,3 +1268,4 @@ body:not(.light){--ink:#F4F7FB;--ink2:#B8C2D4}
   .post{border-radius:var(--r-lg)}
   h2,.page-head h2{font-size:20px}
 }
+.logo-mark{border-radius:28%;object-fit:cover}
