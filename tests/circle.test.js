@@ -47,10 +47,10 @@ before(async () => {
 });
 after(() => { if (server) server.kill(); if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); });
 
-test('health reports v6', async () => {
+test('health reports v6.1', async () => {
   const r = await api('/api/health');
   assert.strictEqual(r.data.ok, true);
-  assert.strictEqual(r.data.version, '6.0.0');
+  assert.strictEqual(r.data.version, '6.1.0');
 });
 
 test('auth: register, login, wrong password, short password', async () => {
@@ -261,4 +261,80 @@ test('live endpoint ETag 304', async () => {
   await first.json();
   const second = await fetch(BASE + '/api/live', { headers: { Authorization: 'Bearer ' + u.token, 'If-None-Match': etag } });
   assert.strictEqual(second.status, 304);
+});
+
+test('video post: feed post with video + cover, invalid/oversized rejected, range works', async () => {
+  const u = await register('videouser');
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  // minimal MP4 header (ftyp box) — enough for magic-byte validation
+  const mp4Head = Buffer.concat([
+    Buffer.from([0,0,0,24]), Buffer.from('ftypmp42'), Buffer.from([0,0,0,0]),
+    Buffer.from('mp42isom'), Buffer.alloc(2048, 7)
+  ]);
+  const video = 'data:video/mp4;base64,' + mp4Head.toString('base64');
+  const post = await api('/api/posts', { method: 'POST', token: u.token,
+    body: { content: 'my video post', videoUrl: video, images: [png], imageUrl: png } });
+  assert.strictEqual(post.status, 201, JSON.stringify(post.data));
+  assert.strictEqual(post.data.post.type, 'post');
+  assert.ok(post.data.post.videoUrl.startsWith('/api/media/post/'));
+  assert.ok(post.data.post.imageUrl.startsWith('/api/media/post/')); // cover frame
+  assert.strictEqual(post.data.post.images.length, 1); // poster only, no carousel mix
+  const feed = await api('/api/feed', { token: u.token });
+  assert.ok(feed.data.posts.some(p => p.id === post.data.post.id && p.videoUrl));
+  // media serves video bytes + HTTP Range (mobile playback/seeking)
+  const full = await fetch(BASE + post.data.post.videoUrl);
+  assert.strictEqual(full.status, 200);
+  assert.match(full.headers.get('content-type'), /video\/mp4/);
+  assert.strictEqual(full.headers.get('accept-ranges'), 'bytes');
+  const ranged = await fetch(BASE + post.data.post.videoUrl, { headers: { Range: 'bytes=0-99' } });
+  assert.strictEqual(ranged.status, 206);
+  assert.match(ranged.headers.get('content-range'), /^bytes 0-99\//);
+  assert.strictEqual((await ranged.arrayBuffer()).byteLength, 100);
+  const badRange = await fetch(BASE + post.data.post.videoUrl, { headers: { Range: 'bytes=999999-' } });
+  assert.strictEqual(badRange.status, 416);
+  // invalid video payload rejected
+  const bad = await api('/api/posts', { method: 'POST', token: u.token,
+    body: { content: 'x', videoUrl: 'data:video/mp4;base64,AAAA' } });
+  assert.strictEqual(bad.status, 400);
+  // oversized video (over the live-safe cap) rejected with a clear message
+  const big = 'data:video/mp4;base64,' + Buffer.concat([mp4Head, Buffer.alloc(3600000, 3)]).toString('base64');
+  const tooBig = await api('/api/posts', { method: 'POST', token: u.token,
+    body: { content: 'x', videoUrl: big } });
+  assert.strictEqual(tooBig.status, 400);
+  assert.match(tooBig.data.error, /3 MB/);
+});
+
+test('multi-photo carousel post keeps order and count', async () => {
+  const u = await register('carouseluser');
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const post = await api('/api/posts', { method: 'POST', token: u.token,
+    body: { content: 'three photos', images: [png, png, png], imageUrl: png } });
+  assert.strictEqual(post.status, 201);
+  assert.strictEqual(post.data.post.images.length, 3);
+  assert.ok(post.data.post.images[2].includes('/2'));
+});
+
+test('DM + group reply quotes; reply to foreign message is dropped', async () => {
+  const a = await register('replyone');
+  const b = await register('replytwo');
+  const c = await register('replythree');
+  const first = await api(`/api/messages/${b.user.id}`, { method: 'POST', token: a.token, body: { text: 'original message' } });
+  const reply = await api(`/api/messages/${a.user.id}`, { method: 'POST', token: b.token,
+    body: { text: 'replying to you', replyToId: first.data.message.id } });
+  assert.strictEqual(reply.status, 201);
+  assert.strictEqual(reply.data.message.replyTo.id, first.data.message.id);
+  assert.strictEqual(reply.data.message.replyTo.text, 'original message');
+  assert.strictEqual(reply.data.message.replyTo.senderName, 'replyone');
+  // c is not in this conversation: quoting a/b message must not leak
+  const foreign = await api(`/api/messages/${a.user.id}`, { method: 'POST', token: c.token,
+    body: { text: 'sneaky', replyToId: first.data.message.id } });
+  assert.strictEqual(foreign.data.message.replyTo, null);
+  // group reply
+  const group = await api('/api/groups', { method: 'POST', token: a.token, body: { name: 'Reply Group', memberIds: [b.user.id] } });
+  const g1 = await api(`/api/groups/${group.data.group.id}/messages`, { method: 'POST', token: a.token, body: { text: 'group hello' } });
+  const g2 = await api(`/api/groups/${group.data.group.id}/messages`, { method: 'POST', token: b.token,
+    body: { text: 'group reply', replyToId: g1.data.message.id } });
+  assert.strictEqual(g2.data.message.replyTo.text, 'group hello');
+  const thread = await api(`/api/messages/${b.user.id}`, { token: a.token });
+  assert.ok(thread.data.messages.some(m => m.replyTo && m.replyTo.text === 'original message'));
 });

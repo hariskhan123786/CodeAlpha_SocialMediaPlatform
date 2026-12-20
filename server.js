@@ -30,7 +30,7 @@ app.use((req, res, next) => {
   if (IS_VERCEL) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   // Inline handlers are used by the SPA, so script-src needs 'unsafe-inline';
   // frame/object/base restrictions still block clickjacking + injection sinks.
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; media-src 'self' data: https: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'");
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https: blob:; media-src 'self' data: https: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'");
   next();
 });
 // Simple in-memory rate limiter (per instance; blunts brute-force/spam bursts).
@@ -459,9 +459,11 @@ function cleanVideo(v) {
   const x = String(v || '').trim();
   if (!x) return '';
   if (x.startsWith('/api/media/')) return resolveMediaRef(x);
-  if (/^https?:\/\/.+\.(mp4|webm|mov)(\?.*)?$/i.test(x) && x.length <= 1000) return x;
-  const vm = x.match(/^data:video\/(mp4|webm|quicktime);base64,[A-Za-z0-9+/=]+$/);
-  if (vm && x.length <= 5600000 && dataUriMagicOk(x, vm[1] === 'webm' ? 'webm' : 'mp4')) return x;
+  if (/^https?:\/\/.+\.(mp4|webm|mov|m4v)(\?.*)?$/i.test(x) && x.length <= 1000) return x;
+  const vm = x.match(/^data:video\/(mp4|webm|quicktime|x-m4v|3gpp);base64,[A-Za-z0-9+/=]+$/);
+  // Cap keeps the base64 payload safely under the ~4.5MB serverless body limit
+  // (a 3MB video file is ~4.0M base64 chars; larger uploads died silently live).
+  if (vm && x.length <= 4700000 && dataUriMagicOk(x, vm[1] === 'webm' ? 'webm' : 'mp4')) return x;
   return null;
 }
 function cleanAudio(v) {
@@ -570,12 +572,24 @@ function paginate(list, req, defaultLimit = 20) {
   const hasMore = start + limit < list.length;
   return { items, hasMore, nextCursor: hasMore && items.length ? items[items.length - 1].id : null, total: list.length };
 }
+function replySnapshot(replyToId, predicate) {
+  if (!replyToId) return null;
+  const target = (db.messages || []).find(m => m.id === String(replyToId) && predicate(m));
+  if (!target) return null;
+  const sender = db.users.find(u => u.id === target.fromId);
+  const label = target.type === 'voice' ? 'Voice message'
+    : (target.imageUrl && (!target.text || target.text === 'Photo')) ? 'Photo'
+    : String(target.text || '').slice(0, 140);
+  return { id: target.id, fromId: target.fromId, senderName: sender ? sender.name : 'Someone',
+    senderUsername: sender ? sender.username : '', text: label, type: target.type || 'text' };
+}
 function publicMessage(m, viewer) {
   const sender = db.users.find(u => u.id === m.fromId);
   return { id: m.id, fromId: m.fromId, toId: m.toId || '', groupId: m.groupId || '', text: m.text || '',
     type: m.type || 'text', duration: m.duration || 0, read: !!m.read,
     readBy: Array.isArray(m.readBy) ? m.readBy : [],
     reactions: Array.isArray(m.reactions) ? m.reactions : [],
+    replyTo: m.replyTo || null,
     imageUrl: mediaRef(m.imageUrl, `/api/media/message/${m.id}/image`),
     audioUrl: mediaRef(m.audioUrl, `/api/media/message/${m.id}/audio`),
     sender: sender ? { id: sender.id, name: sender.name, username: sender.username, avatarUrl: mediaRef(sender.avatarUrl, `/api/media/user/${sender.id}/avatar`), avatarColor: sender.avatarColor } : null,
@@ -1024,12 +1038,15 @@ app.post('/api/posts', auth, rateLimit({ windowMs: 10*60e3, max: 60, key: userKe
     if (!t || t <= Date.now()) return res.status(400).json({ error: 'Pick a future date/time to schedule this post' });
     scheduledAt = new Date(t).toISOString();
   }
-  if (images === null) return res.status(400).json({ error: 'A photo is invalid or too large. Try smaller photos.' });
-  if (videoUrl === null) return res.status(400).json({ error: 'Video is invalid or too large (max about 4MB from gallery, or a direct MP4/WebM link)' });
+  if (images === null) return res.status(400).json({ error: 'A photo is invalid or too large. Try smaller photos, or JPG/PNG/WebP format.' });
+  if (videoUrl === null) return res.status(400).json({ error: 'Video is invalid or too large. Keep gallery videos under 3 MB (MP4, MOV or WebM), or paste a direct video link.' });
+  const payloadChars = images.reduce((n, v) => n + String(v).length, 0) + String(videoUrl || '').length;
+  if (payloadChars > 4350000) return res.status(400).json({ error: 'This post is too large to upload together. Remove a photo or use a shorter video (under 3 MB), then try again.' });
   if (type === 'reel' && !videoUrl && status === 'published') return res.status(400).json({ error: 'Add a video from your gallery or a video link for your reel' });
   if (!content && !images.length && !videoUrl) return res.status(400).json({ error: 'Write something or add a photo' });
   if (content.length > 1000) return res.status(400).json({ error: 'Post is too long (max 1000 characters)' });
-  const post = { id: uid(type === 'reel' ? 'r' : 'p'), authorId: req.user.id, content, imageUrl: images[0] || '', images, type, videoUrl, status, scheduledAt, location: String(req.body?.location || '').trim().slice(0, 80), createdAt: now() };
+  const postImages = videoUrl ? images.slice(0, 1) : images; // video post: first image is the cover frame
+  const post = { id: uid(type === 'reel' ? 'r' : 'p'), authorId: req.user.id, content, imageUrl: postImages[0] || '', images: postImages, type, videoUrl, status, scheduledAt, location: String(req.body?.location || '').trim().slice(0, 80), createdAt: now() };
   db.posts.push(post);
   if (status === 'published') notifyMentions(content, req.user, post.id);
   await persist();
@@ -1311,8 +1328,10 @@ app.post('/api/messages/:userId', auth, rateLimit({ windowMs: 10*60e3, max: 200,
   if (imageUrl === null) return res.status(400).json({ error: 'Photo is invalid or too large. Try a smaller photo.' });
   if (!text && !audioUrl && !imageUrl) return res.status(400).json({ error: 'Write a message first' });
   const duration = Math.min(300, Math.max(0, Number(req.body?.duration) || 0));
+  const replyTo = replySnapshot(req.body?.replyToId, m =>
+    (m.fromId === req.user.id && m.toId === other.id) || (m.fromId === other.id && m.toId === req.user.id));
   const message = { id: uid('m'), fromId: req.user.id, toId: other.id, text: text || (imageUrl ? 'Photo' : 'Voice message'),
-    type: audioUrl ? 'voice' : (imageUrl ? 'photo' : 'text'), audioUrl: audioUrl || '', imageUrl: imageUrl || '', duration, reactions: [], read: false, createdAt: now() };
+    type: audioUrl ? 'voice' : (imageUrl ? 'photo' : 'text'), audioUrl: audioUrl || '', imageUrl: imageUrl || '', duration, reactions: [], replyTo, read: false, createdAt: now() };
   db.messages.push(message);
   notify(other.id, req.user.id, 'message', '', imageUrl ? 'sent you a photo' : 'sent you a message');
   await persist();
@@ -1402,7 +1421,24 @@ function sendDataUri(req, res, value) {
   res.setHeader('Content-Type', m[1]);
   res.setHeader('ETag', etag);
   res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.setHeader('Accept-Ranges', 'bytes');
   if (req.headers['if-none-match'] === etag) return res.status(304).end();
+  const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+  if (range && (range[1] || range[2])) {
+    let start = range[1] ? parseInt(range[1], 10) : 0;
+    let end = range[2] ? parseInt(range[2], 10) : buf.length - 1;
+    if (!range[1] && range[2]) { start = Math.max(0, buf.length - parseInt(range[2], 10)); end = buf.length - 1; }
+    if (start > end || start >= buf.length) {
+      res.setHeader('Content-Range', `bytes */${buf.length}`);
+      return res.status(416).end();
+    }
+    end = Math.min(end, buf.length - 1);
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${buf.length}`);
+    res.setHeader('Content-Length', String(end - start + 1));
+    return res.send(buf.subarray(start, end + 1));
+  }
+  res.setHeader('Content-Length', String(buf.length));
   res.send(buf);
 }
 app.get('/api/media/:kind/:id/:field', optionalAuth, (req, res) => {
@@ -1763,9 +1799,10 @@ app.post('/api/groups/:id/messages', auth, rateLimit({ windowMs: 10*60e3, max: 2
   const imageUrl = cleanImage(req.body?.imageUrl);
   if (imageUrl === null) return res.status(400).json({ error: 'Photo is invalid or too large. Try a smaller photo.' });
   if (!text && !imageUrl) return res.status(400).json({ error: 'Write a message first' });
+  const replyTo = replySnapshot(req.body?.replyToId, m => m.groupId === group.id);
   const message = { id: uid('m'), fromId: req.user.id, toId: '', groupId: group.id,
     text: text || 'Photo', type: imageUrl ? 'photo' : 'text', imageUrl: imageUrl || '', audioUrl: '',
-    duration: 0, reactions: [], readBy: [req.user.id], read: false, createdAt: now() };
+    duration: 0, reactions: [], replyTo, readBy: [req.user.id], read: false, createdAt: now() };
   db.messages.push(message);
   await persist();
   res.status(201).json({ message: publicMessage(message, req.user) });
@@ -1830,7 +1867,7 @@ app.delete('/api/admin/users/:id', auth, adminOnly, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'CIRCLE', version: '6.0.0', database: dbMode }));
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'CIRCLE', version: '6.1.0', database: dbMode }));
 
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'Upload is too large' });

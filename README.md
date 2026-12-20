@@ -189,7 +189,7 @@ Developed by **Haris Khan** · GitHub: [@hariskhan123786](https://github.com/har
 ```bash
 npm test   # node:test — boots the real server on a throwaway database
 ```
-12 integration tests cover auth, the private follow-request flow, pagination,
+15 integration tests cover auth, the private follow-request flow, pagination,
 the media endpoint (incl. unsigned private media blocked), comment threading/
 likes/mentions, report → suspend → login blocked, draft IDOR, XSS handling,
 email-change password gate, push-disabled behaviour, DM photo/reactions/
@@ -205,3 +205,32 @@ groups, onboarding/close-friends stories, and live-polling ETags.
 | `RESEND_API_KEY` + `EMAIL_FROM` | Transactional email (reset/verify); needs a verified Resend domain for real recipients |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Web Push notifications |
 | `APP_URL` | Canonical base URL for email links |
+
+## CIRCLE v6.1 — create flow, video posts & chat polish (2026-12-20)
+
+- **Post system fixed**: instant photo/video preview (before compression),
+  robust compression with clear HEIC/large-photo errors, upload progress with
+  retry that keeps your media + caption, and payload sizes that stay safely
+  under the live serverless body limit (the old flow could fail silently on
+  multi-photo posts and larger videos).
+- **Video posts**: Create → Post now accepts one gallery video (up to 3 MB,
+  MP4/MOV/WebM) as a normal feed post with an automatic cover frame, muted
+  autoplay in view, tap for sound, play/pause + seek controls, and
+  HTTP Range media serving for reliable mobile playback. Video posts also
+  appear in Explore (Videos tab) and the profile grid with a play badge.
+- **Create sheet**: full-screen mobile sheet, carousel swipe/dots, thumbnail
+  row (remove / tap to make cover), caption + location + audience note,
+  sticky Share button, drafts/scheduling kept. Story and Reel creation got
+  the same instant-preview sheet treatment.
+- **Chat (Instagram DM feel)**: chat search, Active-now row, merged
+  groups + DMs sorted by activity, unread emphasis, date separators,
+  reply quotes (DM + group, server-validated), photo preview with caption
+  before sending, tap-to-view photos, voice-message player, Seen/Sent line,
+  sticky auto-growing input, new-messages pill. Voice messages, reactions,
+  groups and WebRTC video calls are unchanged.
+- **Design polish**: premium typography/spacing, glass top/bottom bars,
+  clean cards, story rings, rounded media, profile Posts/Reels tabs,
+  explore badges, fast micro-animations, high-contrast dark + light themes.
+- Tests: 15 integration tests (`npm test`), including video-post creation,
+  oversized/invalid video rejection, multi-photo carousel, DM/group reply
+  quotes and media Range responses.
