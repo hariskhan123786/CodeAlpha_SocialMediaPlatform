@@ -1075,3 +1075,9 @@ body.light .bottom-nav button.on{background:rgba(255,90,60,.1)}
 .create-pick-row .create-pick{flex:1}
 .create-progress-bar.finishing{animation:finishingPulse 1s ease-in-out infinite alternate}
 @keyframes finishingPulse{from{opacity:.55}to{opacity:1}}
+
+/* ===== v6.2.1 file inputs: never display:none (Android WebView label trigger) ===== */
+label{position:relative}
+input[type="file"],input[type="file"].file-input{position:absolute!important;width:1px!important;height:1px!important;opacity:0!important;overflow:hidden!important;clip:rect(0 0 0 0)!important;clip-path:inset(50%)!important;white-space:nowrap!important;border:0!important;padding:0!important;margin:-1px!important;pointer-events:none}
+.create-pick{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}
+.toast{font-size:15.5px;padding:16px 26px;z-index:200}

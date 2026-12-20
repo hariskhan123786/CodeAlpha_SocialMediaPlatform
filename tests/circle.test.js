@@ -47,10 +47,10 @@ before(async () => {
 });
 after(() => { if (server) server.kill(); if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); });
 
-test('health reports v6.2', async () => {
+test('health reports v6.2.1', async () => {
   const r = await api('/api/health');
   assert.strictEqual(r.data.ok, true);
-  assert.strictEqual(r.data.version, '6.2.0');
+  assert.strictEqual(r.data.version, '6.2.1');
 });
 
 test('auth: register, login, wrong password, short password', async () => {

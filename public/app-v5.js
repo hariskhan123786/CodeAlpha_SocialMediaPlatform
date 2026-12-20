@@ -101,7 +101,7 @@ createPost=function(){
   <div class="thumb-row" id="thumb-row"></div>
   <div class="choice-row">
    <label class="btn btn-accent btn-sm" style="cursor:pointer">${icon('upload',15)} Photos from gallery
-    <input type="file" accept="image/*" multiple class="hidden" onchange="handleGalleryPhotos(this)"></label>
+    <input type="file" accept="image/*" multiple class="file-input" onchange="handleGalleryPhotos(this)"></label>
    <button onclick="document.getElementById('sample-row').classList.toggle('hidden')">Sample photos</button>
   </div>
   <div class="photo-grid hidden" id="sample-row">${PHOTOS.map(url=>`<button onclick="addPickedPhoto('${url}')"><img src="${url}" alt="Sample" loading="lazy"></button>`).join('')}</div>
@@ -180,7 +180,7 @@ addStory=function(){
   <div class="create-preview story-preview" id="story-preview"><span>${icon('image',34)}<br>9:16 story preview</span><div class="cap-overlay" id="story-cap-overlay"></div><div class="sticker-overlay" id="story-sticker-overlay"></div></div>
   <div class="choice-row">
    <label class="btn btn-accent btn-sm" style="cursor:pointer">${icon('upload',15)} Photo from gallery
-    <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this,d=>{pickedPhoto=d;updStoryPreview()},1080)"></label>
+    <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this,d=>{pickedPhoto=d;updStoryPreview()},1080)"></label>
    <button onclick="document.getElementById('story-samples').classList.toggle('hidden')">Sample photos</button>
   </div>
   <div class="photo-grid hidden" id="story-samples">${PHOTOS.map(url=>`<button onclick="pickedPhoto='${url}';updStoryPreview()"><img src="${url}" alt="Sample" loading="lazy"></button>`).join('')}</div>
@@ -254,9 +254,9 @@ addReel=function(){
   <div class="create-preview story-preview" id="reel-preview"><span>${icon('film',34)}<br>Reel preview</span></div>
   <div class="choice-row">
    <label class="btn btn-accent btn-sm" style="cursor:pointer">${icon('upload',15)} Video from gallery
-    <input type="file" accept="video/*" class="hidden" onchange="handleGalleryVideo(this)"></label>
+    <input type="file" accept="video/*" class="file-input" onchange="handleGalleryVideo(this)"></label>
    <label class="btn btn-ghost btn-sm" style="cursor:pointer">${icon('image',15)} Cover photo
-    <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this,d=>{pickedPhoto=d;toast('Cover ready.')},900)"></label>
+    <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this,d=>{pickedPhoto=d;toast('Cover ready.')},900)"></label>
   </div>
   <div class="field"><label>Or video link (MP4 / WebM)</label><input id="reel-video" placeholder="https://…/video.mp4"></div>
   <div class="field"><label>Caption</label><textarea id="reel-caption" rows="3" maxlength="1000" placeholder="Write a caption… #Reels"></textarea></div>
@@ -470,7 +470,7 @@ function drawHlEditor(){
  el.innerHTML=hlDraft.map((h,i)=>`<div class="hl-edit-row">
   <label class="hl-cover-pick" title="Cover photo from gallery">
    ${h.coverUrl?`<img src="${esc(h.coverUrl)}" alt="Cover">`:icon('image',22)}
-   <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this,d=>{hlDraft[${i}].coverUrl=d;drawHlEditor()},600)"></label>
+   <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this,d=>{hlDraft[${i}].coverUrl=d;drawHlEditor()},600)"></label>
   <input placeholder="Title e.g. Travel" maxlength="24" value="${esc(h.title)}" oninput="hlDraft[${i}].title=this.value">
   <button class="icon-btn" title="Remove" onclick="hlDraft.splice(${i},1);drawHlEditor()">${icon('trash')}</button>
  </div>`).join('')||'<p style="color:var(--ink2)">No highlights yet.</p>';
@@ -917,7 +917,7 @@ renderThread = async function(userId) {
   if (form && userId && !form.querySelector('.photo-btn')) {
     const label = document.createElement('label');
     label.className = 'icon-btn photo-btn'; label.title = 'Send a photo'; label.style.cursor = 'pointer';
-    label.innerHTML = icon('image') + `<input type="file" accept="image/*" class="hidden" onchange="sendPhotoMessage('${userId}',this)">`;
+    label.innerHTML = icon('image') + `<input type="file" accept="image/*" class="file-input" onchange="sendPhotoMessage('${userId}',this)">`;
     form.insertBefore(label, form.querySelector('input'));
   }
 };
@@ -1002,7 +1002,7 @@ async function renderGroupThread(groupId) {
      </div>
      <form class="chat-form" onsubmit="sendGroupMessage(event,'${group.id}')">
       <label class="icon-btn" title="Send a photo" style="cursor:pointer">${icon('image')}
-       <input type="file" accept="image/*" class="hidden" onchange="sendGroupPhoto('${group.id}',this)"></label>
+       <input type="file" accept="image/*" class="file-input" onchange="sendGroupPhoto('${group.id}',this)"></label>
       <input id="chat-input" placeholder="Message ${esc(group.name)}…" maxlength="1000" autocomplete="off">
       <button class="btn btn-accent btn-sm" type="submit">${icon('send', 16)} Send</button>
      </form>`;

@@ -17,7 +17,21 @@ Object.assign(ICONS, {
   camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
   gear: '<line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/>'
 });
-const CIRCLE_VERSION = '6.2.0';
+const CIRCLE_VERSION = '6.2.1';
+/* v6.2.1: Android WebView does not reliably open the gallery when a label
+   points at a display:none file input. Inputs are now visually hidden but
+   clickable (circle.css .file-input), and every label tap explicitly calls
+   input.click() inside the user gesture, with visible feedback. */
+document.addEventListener('click', function (e) {
+  const label = e.target && e.target.closest ? e.target.closest('label') : null;
+  if (!label) return;
+  const input = label.htmlFor ? document.getElementById(label.htmlFor)
+    : label.querySelector('input[type="file"]');
+  if (!input || input.type !== 'file' || e.target === input) return;
+  e.preventDefault();
+  toast('Opening gallery…');
+  input.click();
+}, true);
 const V7_VIDEO_MAX = 3 * 1024 * 1024;          // gallery video file cap (live body limit)
 const V7_PHOTOS_TOTAL_MAX = 4050000;            // base64 chars for all photos together
 const v7fmtMB = n => (n / 1048576).toFixed(n >= 10485760 ? 0 : 1) + ' MB';
@@ -214,8 +228,8 @@ createPost = function () {
         <label class="btn btn-accent create-pick" for="create-photo-input">${icon('image', 18)} Photos</label>
         <label class="btn btn-ghost create-pick" for="create-video-input">${icon('film', 18)} Video</label>
       </div>
-      <input type="file" id="create-photo-input" accept="image/*" multiple class="hidden" onchange="handleCreateFiles(this)">
-      <input type="file" id="create-video-input" accept="video/*" class="hidden" onchange="handleCreateFiles(this)">
+      <input type="file" id="create-photo-input" accept="image/*" multiple class="file-input" onchange="handleCreateFiles(this)">
+      <input type="file" id="create-video-input" accept="video/*" class="file-input" onchange="handleCreateFiles(this)">
       <p class="create-hint">Up to 10 photos (carousel), or one video up to 3 MB (MP4, MOV or WebM). Preview shows instantly.</p>
       <div class="caption-row">${avatar(state.me, 38)}
         <textarea id="create-caption" rows="3" maxlength="1000" placeholder="Write a caption… #hashtags and @mentions work"
@@ -253,7 +267,9 @@ function v7CreateError(msg) {
 async function handleCreateFiles(input) {
   const files = [...(input.files || [])];
   input.value = '';
-  if (!files.length || !v7Create) return;
+  if (!files.length) { toast('No file selected. Tap Photos or Video to try again.'); return; }
+  if (!v7Create) return;
+  toast(files.length + (files.length === 1 ? ' file selected — preview below.' : ' files selected — preview below.'));
   const videos = files.filter(v7IsVideoFile);
   const photos = files.filter(f => !v7IsVideoFile(f));
   if (videos.length) {
@@ -287,7 +303,7 @@ async function v7AddCreatePhotos(files) {
       item.status = 'ready';
     } catch (e) {
       item.status = 'error'; item.error = e.message;
-      v7CreateError(e.message);
+      v7CreateError(e.message + ' Remove it and choose the photo again to retry.');
     }
     if (!v7Create || !v7Create.items.includes(item)) return;
     updCreatePreview();
@@ -494,12 +510,12 @@ addReel = function () {
       <div class="create-error hidden" id="reel-error" role="alert"></div>
       <div class="create-progress hidden" id="reel-progress"><div class="create-progress-bar" id="reel-progress-bar"></div><span id="reel-progress-text">Uploading…</span></div>
       <label class="btn btn-accent create-pick" for="reel-file-input">${icon('film', 18)} Video from gallery</label>
-      <input type="file" id="reel-file-input" accept="video/*" class="hidden" onchange="handleGalleryVideo(this)">
+      <input type="file" id="reel-file-input" accept="video/*" class="file-input" onchange="handleGalleryVideo(this)">
       <p class="create-hint">Gallery videos up to 3 MB (MP4, MOV or WebM). Longer videos: paste a direct MP4/WebM link below.</p>
       <div class="field"><label>Or video link (MP4 / WebM)</label><input id="reel-video" placeholder="https://…/video.mp4"></div>
       <div class="field"><label>Cover photo (optional)</label>
         <label class="btn btn-ghost btn-sm" style="cursor:pointer">${icon('image', 15)} Choose cover
-          <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this,d=>{pickedPhoto=d;toast('Cover ready.')},900)"></label></div>
+          <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this,d=>{pickedPhoto=d;toast('Cover ready.')},900)"></label></div>
       <div class="field"><label>Caption</label>
         <textarea id="reel-caption" rows="3" maxlength="1000" placeholder="Write a caption… #Reels"></textarea></div>
     </div>
@@ -585,7 +601,7 @@ addStory = function () {
       <div class="create-preview story-preview" id="story-preview"></div>
       <div class="create-error hidden" id="story-error" role="alert"></div>
       <label class="btn btn-accent create-pick" for="story-file-input">${icon('camera', 18)} Photo from gallery</label>
-      <input type="file" id="story-file-input" accept="image/*" class="hidden" onchange="v7HandleStoryPhoto(this)">
+      <input type="file" id="story-file-input" accept="image/*" class="file-input" onchange="v7HandleStoryPhoto(this)">
       <p class="create-hint">Your story stays live for 24 hours. Preview shows instantly.</p>
       <div class="field"><label>Filter</label><div class="chip-row" id="filter-row">
         ${Object.keys(STORY_FILTER_CSS).map(f => `<button type="button" class="chip ${f === 'none' ? 'on' : ''}" data-filter="${f}" onclick="setStoryFilter('${f}')">${f[0].toUpperCase() + f.slice(1)}</button>`).join('')}
@@ -624,6 +640,7 @@ async function v7HandleStoryPhoto(input) {
   if (err) err.classList.add('hidden');
   if (v7StoryPreviewUrl && v7StoryPreviewUrl.startsWith('blob:')) URL.revokeObjectURL(v7StoryPreviewUrl);
   v7StoryPreviewUrl = URL.createObjectURL(file);
+  toast('Photo selected — story preview below.');
   updStoryPreview(); // instant preview
   try {
     pickedPhoto = await compressImageFile(file, 1080, 700000);
@@ -1121,7 +1138,7 @@ renderThread = async function (userId) {
       <div class="thread" id="thread-box">${v7ThreadHtml(messages)}</div>
       ${v7ChatFormHtml('Message ' + user.name.split(' ')[0] + '…', `sendMessage(event,'${user.id}')`,
         `<label class="icon-btn photo-btn" title="Send a photo" aria-label="Send a photo">${icon('image')}
-           <input type="file" accept="image/*" class="hidden" onchange="sendPhotoMessage('${user.id}',this)"></label>
+           <input type="file" accept="image/*" class="file-input" onchange="sendPhotoMessage('${user.id}',this)"></label>
          <button type="button" class="icon-btn voice-btn" title="Voice message" aria-label="Voice message"
            onclick="toggleVoiceRecord('${user.id}',this)">${icon('mic')}</button>`)}`;
     v7ScrollThread(false);
@@ -1260,7 +1277,7 @@ renderGroupThread = async function (groupId) {
       <div class="thread" id="thread-box">${v7ThreadHtml(messages)}</div>
       ${v7ChatFormHtml('Message ' + group.name + '…', `sendGroupMessage(event,'${group.id}')`,
         `<label class="icon-btn photo-btn" title="Send a photo" aria-label="Send a photo">${icon('image')}
-           <input type="file" accept="image/*" class="hidden" onchange="sendGroupPhoto('${group.id}',this)"></label>`)}`;
+           <input type="file" accept="image/*" class="file-input" onchange="sendGroupPhoto('${group.id}',this)"></label>`)}`;
     v7ScrollThread(false);
     refreshUnread();
     stopThreadPoll();

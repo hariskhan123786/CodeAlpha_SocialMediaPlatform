@@ -519,7 +519,7 @@ function pickPhoto() {
   openOverlay(`<div class="modal">
     <h3>Add a photo</h3><p class="sub">Upload from your phone/computer, pick a sample, or paste an image URL.</p>
     <label class="upload-drop">${icon('upload')}<b>Upload photo</b><span>Gallery / camera — auto resized for fast posting</span>
-      <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this, d => { pickedPhoto=d; document.querySelectorAll('.photo-grid button').forEach(b=>b.classList.remove('sel')); toast('Photo ready. Tap Use photo.'); })">
+      <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this, d => { pickedPhoto=d; document.querySelectorAll('.photo-grid button').forEach(b=>b.classList.remove('sel')); toast('Photo ready. Tap Use photo.'); })">
     </label><div style="height:16px"></div>
     <div class="photo-grid">${PHOTOS.map(url => `<button class="${pickedPhoto===url?'sel':''}" onclick="pickedPhoto='${url}';document.querySelectorAll('.photo-grid button').forEach(b=>b.classList.remove('sel'));this.classList.add('sel')"><img src="${url}" alt="Photo option" loading="lazy"></button>`).join('')}</div>
     <div class="field"><label>Or image URL</label><input id="photo-url" placeholder="https://…" value="${pickedPhoto && !PHOTOS.includes(pickedPhoto) ? esc(pickedPhoto) : ''}"></div>
@@ -542,7 +542,7 @@ function addStory() {
   openOverlay(`<div class="modal">
     <h3>Add to your story</h3><p class="sub">Upload from your phone/computer. Stories stay on CIRCLE for 24 hours.</p>
     <label class="upload-drop">${icon('upload')}<b>Upload story photo</b><span>Gallery / camera — auto resized</span>
-      <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this, d => { pickedPhoto=d; document.querySelectorAll('.photo-grid button').forEach(b=>b.classList.remove('sel')); toast('Story photo ready. Tap Publish story.'); }, 1080)">
+      <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this, d => { pickedPhoto=d; document.querySelectorAll('.photo-grid button').forEach(b=>b.classList.remove('sel')); toast('Story photo ready. Tap Publish story.'); }, 1080)">
     </label><div style="height:16px"></div>
     <div class="photo-grid">${PHOTOS.map(url => `<button onclick="pickedPhoto='${url}';document.querySelectorAll('.photo-grid button').forEach(b=>b.classList.remove('sel'));this.classList.add('sel')"><img src="${url}" alt="Story photo option" loading="lazy"></button>`).join('')}</div>
     <div class="field"><label>Caption (optional)</label><input id="story-caption" maxlength="80" placeholder="e.g. Studio day"></div>
@@ -737,11 +737,11 @@ function editProfile() {
       <div class="field"><label>Website</label><input id="e-website" value="${esc(u.website||'')}" placeholder="https://…"></div>
       <div class="field"><label>Profile photo</label>
         <label class="upload-drop" style="padding:16px">${icon('upload')}<b>Upload profile photo</b><span>From gallery / camera</span>
-        <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this,d=>{window._editAvatar=d;toast('Profile photo ready. Save changes.')},600)"></label>
+        <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this,d=>{window._editAvatar=d;toast('Profile photo ready. Save changes.')},600)"></label>
         <input id="e-avatar" style="margin-top:10px" value="${u.avatarUrl && !u.avatarUrl.startsWith('data:') ? esc(u.avatarUrl) : ''}" placeholder="…or paste photo URL"></div>
       <div class="field"><label>Cover photo</label>
         <label class="upload-drop" style="padding:16px">${icon('upload')}<b>Upload cover photo</b><span>From gallery / camera</span>
-        <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this,d=>{window._editCover=d;toast('Cover photo ready. Save changes.')},1400)"></label>
+        <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this,d=>{window._editCover=d;toast('Cover photo ready. Save changes.')},1400)"></label>
         <input id="e-cover" style="margin-top:10px" value="${u.coverUrl && !u.coverUrl.startsWith('data:') ? esc(u.coverUrl) : ''}" placeholder="…or paste cover URL"></div>
       <div style="display:flex;gap:10px;margin-top:6px">
         <button type="button" class="btn btn-ghost" style="flex:1" onclick="closeOverlay()">Cancel</button>
@@ -817,7 +817,7 @@ function addReel() {
     <div class="field"><label>Video link (MP4 / WebM)</label><input id="reel-video" placeholder="https://…/video.mp4"></div>
     <div class="field"><label>Caption</label><textarea id="reel-caption" rows="3" maxlength="1000" placeholder="Write a caption… #Reels"></textarea></div>
     <label class="upload-drop">${icon('upload')}<b>Upload cover photo</b><span>Optional thumbnail</span>
-      <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this,d=>{pickedPhoto=d;toast('Cover ready.')},900)"></label>
+      <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this,d=>{pickedPhoto=d;toast('Cover ready.')},900)"></label>
     <div style="display:flex;gap:10px;margin-top:18px">
       <button class="btn btn-ghost" style="flex:1" onclick="closeOverlay()">Cancel</button>
       <button class="btn btn-accent" style="flex:1" onclick="submitReel()">Publish reel</button></div></div>`);

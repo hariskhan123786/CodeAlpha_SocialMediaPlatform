@@ -1,7 +1,7 @@
-/* CIRCLE service worker v13: Web Push notifications + offline shell fallback.
+/* CIRCLE service worker v14: Web Push notifications + offline shell fallback.
    Network-first so the APK/website never run stale JS after an update;
    the version bump + cache purge below clears any older cached shell. */
-const SW_VERSION = 'circle-v13';
+const SW_VERSION = 'circle-v14';
 self.addEventListener('install', event => { self.skipWaiting(); });
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {

@@ -194,7 +194,7 @@ function createPost(){
   <div class="create-preview" id="create-preview"><span>${icon('image',34)}<br>Your photo preview</span></div>
   <div class="choice-row">
    <label class="btn btn-ghost btn-sm" style="cursor:pointer">${icon('upload',15)} Upload photo
-    <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this,d=>{pickedPhoto=d;updCreatePreview()})"></label>
+    <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this,d=>{pickedPhoto=d;updCreatePreview()})"></label>
    <button onclick="document.getElementById('sample-row').classList.toggle('hidden')">Sample photos</button>
   </div>
   <div class="photo-grid hidden" id="sample-row">${PHOTOS.map(url=>`<button onclick="pickedPhoto='${url}';updCreatePreview()"><img src="${url}" alt="Sample" loading="lazy"></button>`).join('')}</div>
@@ -221,7 +221,7 @@ function addStory(){
   <div class="create-preview story-preview" id="story-preview"><span>${icon('image',34)}<br>9:16 story preview</span><div class="cap-overlay" id="story-cap-overlay"></div></div>
   <div class="choice-row">
    <label class="btn btn-ghost btn-sm" style="cursor:pointer">${icon('upload',15)} Upload photo
-    <input type="file" accept="image/*" class="hidden" onchange="handleUpload(this,d=>{pickedPhoto=d;updStoryPreview()},1080)"></label>
+    <input type="file" accept="image/*" class="file-input" onchange="handleUpload(this,d=>{pickedPhoto=d;updStoryPreview()},1080)"></label>
    <button onclick="document.getElementById('story-samples').classList.toggle('hidden')">Sample photos</button>
   </div>
   <div class="photo-grid hidden" id="story-samples">${PHOTOS.map(url=>`<button onclick="pickedPhoto='${url}';updStoryPreview()"><img src="${url}" alt="Sample" loading="lazy"></button>`).join('')}</div>

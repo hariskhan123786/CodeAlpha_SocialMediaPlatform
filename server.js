@@ -1898,7 +1898,7 @@ app.delete('/api/admin/users/:id', auth, adminOnly, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'CIRCLE', version: '6.2.0', database: dbMode }));
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'CIRCLE', version: '6.2.1', database: dbMode }));
 
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'Upload is too large' });
